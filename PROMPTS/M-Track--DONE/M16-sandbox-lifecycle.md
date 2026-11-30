@@ -21,9 +21,12 @@ ADR-021 must decide:
   ambient env or starts from a minimal one (the existing `spawnSync` posture
   in `CommandCheck` is the precedent for minimal env).
 - **Limit:** what the limits mean and how they fail closed. The existing
-  `ContainerSandbox` already takes `memoryBytes` / `cpuShares` / `pidsLimit`
-  in its constructor; the lifecycle needs to expose these as a typed config
-  record so an embedder can declare them and the runtime can audit them.
+  `ContainerSandbox` already takes `memoryLimit` / `cpuPeriod` with `cpuQuota` /
+  `pidsLimit` in its constructor; the lifecycle needs to expose these as a typed
+  config record so an embedder can declare them and the runtime can audit them.
+  Do not restate these as `memoryBytes` / `cpuShares`; those names do not exist
+  in `src/container-sandbox.ts` and an agent following this prompt will write
+  options the runner rejects.
 - **Destroy:** deterministic teardown; no orphaned containers. On process
   exit, a `beforeExit` (or signal handler) sweeps active sandboxes. Destroy
   must remove the Docker container (`docker rm -f`) and any tmpdir mounts.

@@ -65,9 +65,9 @@ TypeScript foundation on Node 24.18.0, ~18,100 lines of source across 62 modules
 `rest-anchors.ts`, `updates.ts`, `incident.ts`, `health.ts`, `anchors.ts`,
 `signature-suite.ts`, `signing-keys.ts`,
 `retention.ts`, `adversarial.ts`, `policy-analysis.ts`, and
-`incident-store-pg.ts` are the latest additions), 932 tests
-(`tests/`, `security-tests/`; 909 pass, 23 Postgres-mode tests skip cleanly
-without `DATABASE_URL`), a 12-case attack
+`incident-store-pg.ts` are the latest additions), 933 tests
+(`tests/`, `security-tests/`; 910 pass, 23 Postgres-mode tests skip cleanly
+without `DATABASE_URL`; 947/947 pass with a disposable Postgres 16), a 12-case attack
 corpus (`security-attacks/`), legitimate-task fixtures and a document corpus
 (`security-fixtures/`), three policy fixtures (`tests/fixtures/policy/`), five
 threat models (`threat-models/`), a measured benchmark (`benchmarks/results.json`),
@@ -455,9 +455,9 @@ Dev dependencies: `typescript`, `@types/node`.
 
 ## What was tested
 
-All 932 tests run (909 green; 23 Postgres-mode tests skip without
-`DATABASE_URL`/`RESTORE_DATABASE_URL`; the Postgres suites were not run for
-this snapshot, so the numbers above are the skip-clean local run). Coverage of the
+All 933 tests run without `DATABASE_URL` (910 green; 23 Postgres-mode tests
+skip). On 2026-12-03 the Postgres suites ran live on a disposable Postgres 16
+container: 947 tests, 947 pass, 0 skip. Coverage of the
 twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, M16, M17, M18, H1, H10, H12, H13, H15, H2, H8, H11:
 
 1 no capability -> deny (3) | 2 model cannot mint (3) | 3 document cannot
@@ -511,8 +511,8 @@ reproducible (audit ticket 17):
   benchmark event count 2,565; v2 bundle 552,452 bytes; bundle sign 8.371 ms;
   bundle verify 82.82 ms; checkpoint sign 0.862 ms; checkpoint verify 0.484 ms;
   both artifacts verified. Phase 2 (per-event ML-DSA or a Merkle batch root)
-  is triggered by 2027-01-15 or event volume above 10,000 events/day,
-  whichever comes first.
+  is triggered by event volume above 10,000 events/day or the first deployment
+  that needs per-event provenance, whichever comes first.
 
 These numbers describe a 12-case corpus written by the same person who wrote the
 code. They are not evidence of security against a competent adversary.
@@ -655,8 +655,8 @@ Ordered by severity.
     covers the portable bundle, checkpoint, build manifest, update descriptor,
     and rollback grant, not bare events or `AuditExport`. The trigger for the
     per-event decision (ML-DSA per event or a Merkle batch root signed per
-    checkpoint) is 2027-01-15 or event volume above 10,000 events/day,
-    whichever comes first. The measured 1,000-event v2 bundle is in the
+    checkpoint) is event volume above 10,000 events/day or the first deployment
+    that needs per-event provenance, whichever comes first. The measured 1,000-event v2 bundle is in the
     benchmark (`evidence.v2Anchor`).
 
 ## What M2 closed

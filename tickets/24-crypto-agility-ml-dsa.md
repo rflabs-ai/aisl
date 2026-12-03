@@ -43,8 +43,8 @@ body; sidecars carry only signatures. v1 reads require `allowLegacy`.
 sign 0.862 ms, verify 0.484 ms; both artifacts verified. Recorded in
 `CURRENT_STATE.md` and `benchmarks/results.json` (`evidence.v2Anchor`).
 
-Phase 2 trigger: 2027-01-15 or event volume above 10,000 events/day, whichever
-comes first. Phase 2 chooses per-event ML-DSA or a Merkle batch root signed per
+Phase 2 trigger: event volume above 10,000 events/day or the first deployment
+that needs per-event provenance, whichever comes first. Phase 2 chooses per-event ML-DSA or a Merkle batch root signed per
 checkpoint.
 
 ## Notes

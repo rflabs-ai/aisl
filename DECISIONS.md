@@ -3345,8 +3345,9 @@ automatic v1 fallback and no malformed-sidecar fallback.
 
 Per-event signatures stay Ed25519 in this release. A 64-byte Ed25519 signature
 becomes 4,627 bytes with ML-DSA-87; whether to pay that per event, or to sign a
-Merkle batch root per checkpoint, is the phase-2 decision. The trigger is
-2027-01-15 or an event volume above 10,000 events/day, whichever comes first.
+Merkle batch root per checkpoint, is the phase-2 decision. The trigger is an
+event volume above 10,000 events/day or the first deployment that needs
+per-event provenance, whichever comes first.
 The measurement is recorded in `CURRENT_STATE.md` and ticket 24.
 
 The Node floor is `>= 24.18.0` because native ML-DSA-87 needs OpenSSL 3.5.

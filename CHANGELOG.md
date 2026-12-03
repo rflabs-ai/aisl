@@ -52,7 +52,8 @@ Breaking change, public package. See ADR-046 and
 ### Unchanged
 
 - Per-event signatures remain Ed25519. Per-event ML-DSA is deferred to the
-  phase-2 decision (2027-01-15 or above 10,000 events/day).
+  phase-2 decision (above 10,000 events/day or before the first deployment that
+  needs per-event provenance).
 - No new runtime dependency. `node:crypto` only.
 - The capability HMAC key, evidence sealing key, and tenant isolation are
   unchanged.

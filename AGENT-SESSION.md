@@ -63,8 +63,10 @@ was left, and what the next session should pick up.
   accepts it only with `--allow-legacy`.
 - No key IDs in 0.2.0. Rotation is a flag day.
 - Per-event signatures remain Ed25519. Phase 2 (per-event ML-DSA or a Merkle
-  batch root) is due by 2027-01-15 or above 10,000 events/day.
-- The 23 Postgres-gated tests were not run for this snapshot.
+  batch root) is due above 10,000 events/day or before the first deployment
+  that needs per-event provenance.
+- The 23 Postgres-gated tests ran live on a disposable Postgres 16 container:
+  947/947 pass, 0 skip (2026-12-03).
 
 **Next session should:**
 - Decide phase 2 from the measured anchor cost, or ship a key-ID design if
@@ -77,8 +79,9 @@ was left, and what the next session should pick up.
 - Six slice commits on `feat/ml-dsa-evidence-chain` (`51f144e` runtime floor,
   `43cf241` primitives/keys, `07b6c20` bundles/checkpoints, `27bc049`
   manifests, `9639e40` descriptors/grants, this commit docs/release).
-- Final gate: 932 tests, 909 pass, 0 fail, 23 Postgres-mode skips; typecheck
-  clean.
+- Final gate without `DATABASE_URL`: 933 tests, 910 pass, 0 fail, 23
+  Postgres-mode skips. With a disposable Postgres 16: 947 tests, 947 pass, 0
+  skip. Typecheck clean.
 - `npm run demo`: exit 0 (section 11 v2 offline verify; section 21 v2 update
   chain).
 - `npm run benchmark`: SLO pass; 2,565 events; v2 bundle at 1,000 events =

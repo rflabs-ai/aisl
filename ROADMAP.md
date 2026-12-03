@@ -174,7 +174,8 @@ residual risk, as required. Status markers apply: **[DONE]** / **[NEXT]** / **[ 
   every new bundle, checkpoint, build manifest, update descriptor, and rollback
   grant carries one Ed25519 + ML-DSA-87 suite and requires every entry; the
   Node floor is 24.18.0; v1 artifacts are legacy behind `allowLegacy`. Per-event
-  ML-DSA is deferred to phase 2 (2027-01-15 or 10,000 events/day).
+  ML-DSA is deferred to phase 2 (10,000 events/day or the first deployment
+  that needs per-event provenance).
 
   **Working order (agreed 2026-10-12).** **H14** (continuous adversarial
   evaluation) and **H3** (policy adversarial) run first and in parallel —

@@ -76,6 +76,15 @@ export interface AuditFilters {
   readonly offset?: number;           // default 0
 }
 
+/**
+ * Authorized, tenant-scoped audit query result. This is a **query response
+ * shape, not an evidence artifact** (ticket 27, ADR-047): it is Ed25519-only,
+ * carries no bundle suite, no Merkle root, and no inclusion proof, and
+ * `verifyBundle` refuses it unless the caller passes `allowLegacy: true` plus
+ * an Ed25519 key. Court/incident-grade export is the v2 portable bundle
+ * (`EventLog.bundle()` / `bundleFromEvents`), optionally with an
+ * `asl-evidence-inclusion` artifact for per-event Merkle proofs.
+ */
 export interface AuditExport {
   readonly tenantId: string;
   readonly generatedAt: number;

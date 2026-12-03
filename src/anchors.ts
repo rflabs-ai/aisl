@@ -14,10 +14,15 @@
  * - `verifyAnchoredEvidence`: reconciles a bundle against any number of anchor
  *   sources — binding, head coverage, truncation (a source ahead of the
  *   bundle), and forks (two sources disagreeing at one seq).
- * - `createCheckpoint` / `verifyCheckpoint`: an Ed25519-signed
- *   `asl-anchor-checkpoint` the operator holds off-host. This is the offline
+ * - `createCheckpoint` / `verifyCheckpoint`: a signed
+ *   `asl-anchor-checkpoint` the operator holds off-host, carrying the
+ *   Ed25519 + ML-DSA-87 suite (v2) and, in v3, an RFC 6962 Merkle root over
+ *   its event batch. This is the offline
  *   external witness: a rewritten or truncated chain fails against it even
  *   when the attacker holds the signing key.
+ * - `createInclusionEvidence` / `verifyInclusionEvidence`: the signed v3
+ *   checkpoint plus one inclusion proof per batch event, so an event can be
+ *   bound to the signed root without an ML-DSA signature per event.
  *
  * Trust boundary: the witness receives `{ seq, headHash, eventCount, eventAt }`
  * only — no event content, no tenant data, no signing key. The optional bearer
@@ -36,6 +41,13 @@ import {
   type VerificationResult,
 } from './events.ts';
 import { eventPublicKeys, eventSigningKeys } from './signing-keys.ts';
+import {
+  EMPTY_MERKLE_ROOT,
+  MAX_MERKLE_BATCH,
+  buildMerkleTree,
+  merkleRoot,
+  verifyMerkleInclusion,
+} from './merkle.ts';
 import {
   canonicalSuite,
   requiredSignaturesFromEnv,
@@ -375,6 +387,7 @@ export interface AnchoredVerification {
   readonly sources: readonly AnchorSourceReport[];
   readonly fork?: AnchorFork;
   readonly checkpoint?: CheckpointVerification;
+  readonly inclusion?: InclusionVerification;
   readonly errors: readonly string[];
 }
 
@@ -413,6 +426,7 @@ export function verifyAnchoredEvidence(
     required?: readonly SignatureAlgorithm[];
     sources?: readonly AnchorSource[];
     checkpoint?: EvidenceCheckpoint;
+    inclusion?: EvidenceInclusion;
   } = {},
 ): AnchoredVerification {
   const publicKeys: SignaturePublicKeys = { ...(options.publicKeys ?? {}) };
@@ -503,6 +517,12 @@ export function verifyAnchoredEvidence(
     if (!checkpoint.valid) errors.push(...checkpoint.errors.map((e) => `checkpoint: ${e}`));
   }
 
+  let inclusion: InclusionVerification | undefined;
+  if (options.inclusion !== undefined) {
+    inclusion = verifyInclusionEvidence(options.inclusion, events, commonKeys);
+    if (!inclusion.valid) errors.push(...inclusion.errors.map((e) => `inclusion: ${e}`));
+  }
+
   const valid = bundleResult.valid && errors.length === 0;
   return {
     valid,
@@ -511,6 +531,7 @@ export function verifyAnchoredEvidence(
     sources: reports,
     ...(fork !== undefined ? { fork } : {}),
     ...(checkpoint !== undefined ? { checkpoint } : {}),
+    ...(inclusion !== undefined ? { inclusion } : {}),
     errors,
   };
 }
@@ -601,7 +622,30 @@ export interface EvidenceCheckpointV2 {
   readonly signatures: SignatureMap;
 }
 
-export type EvidenceCheckpoint = EvidenceCheckpointV1 | EvidenceCheckpointV2;
+/**
+ * v3: v2 plus a Merkle root over the batch of event hashes. `batchFromSeq` is
+ * the first event in the tree, `batchToSeq` is the checkpointed head (equal to
+ * `seq`), and `leafCount` is the batch size. A window larger than
+ * `MAX_MERKLE_BATCH` keeps the most recent leafCount events. An empty batch
+ * (a re-checkpoint at the same head) uses the RFC 6962 empty-tree root.
+ */
+export interface EvidenceCheckpointV3 {
+  readonly type: 'asl-anchor-checkpoint';
+  readonly version: 3;
+  readonly seq: number;
+  readonly headHash: string;
+  readonly eventCount: number;
+  readonly createdAt: number;
+  readonly previousCheckpointDigest: string | null;
+  readonly merkleRoot: string;
+  readonly batchFromSeq: number;
+  readonly batchToSeq: number;
+  readonly leafCount: number;
+  readonly signatureSuite: readonly SignatureAlgorithm[];
+  readonly signatures: SignatureMap;
+}
+
+export type EvidenceCheckpoint = EvidenceCheckpointV1 | EvidenceCheckpointV2 | EvidenceCheckpointV3;
 
 function checkpointBodyV1(checkpoint: EvidenceCheckpointV1): Record<string, unknown> {
   return {
@@ -630,26 +674,77 @@ function checkpointBodyV2(
   };
 }
 
+function checkpointBodyV3(
+  checkpoint: EvidenceCheckpointV3,
+): Record<string, unknown> & { signatureSuite: readonly SignatureAlgorithm[] } {
+  return {
+    type: checkpoint.type,
+    version: checkpoint.version,
+    seq: checkpoint.seq,
+    headHash: checkpoint.headHash,
+    eventCount: checkpoint.eventCount,
+    createdAt: checkpoint.createdAt,
+    previousCheckpointDigest: checkpoint.previousCheckpointDigest,
+    merkleRoot: checkpoint.merkleRoot,
+    batchFromSeq: checkpoint.batchFromSeq,
+    batchToSeq: checkpoint.batchToSeq,
+    leafCount: checkpoint.leafCount,
+    signatureSuite: checkpoint.signatureSuite,
+  };
+}
+
 function checkpointBody(checkpoint: EvidenceCheckpoint): Record<string, unknown> {
-  return checkpoint.version === 2
-    ? checkpointBodyV2(checkpoint)
-    : checkpointBodyV1(checkpoint as EvidenceCheckpointV1);
+  if (checkpoint.version === 3) return checkpointBodyV3(checkpoint);
+  if (checkpoint.version === 2) return checkpointBodyV2(checkpoint);
+  return checkpointBodyV1(checkpoint);
 }
 
 export function checkpointDigest(checkpoint: EvidenceCheckpoint): string {
-  // v1 binds the body only (historical format). v2 binds the full artifact,
-  // including the signature map, so a stripped ML-DSA signature changes the
-  // digest the next checkpoint chains to.
-  const target: unknown = checkpoint.version === 2
-    ? checkpoint
-    : checkpointBodyV1(checkpoint as EvidenceCheckpointV1);
+  // v1 binds the body only (historical format). v2 and v3 bind the full
+  // artifact, including the signature map, so a stripped ML-DSA signature
+  // changes the digest the next checkpoint chains to.
+  const target: unknown = checkpoint.version === 1
+    ? checkpointBodyV1(checkpoint)
+    : checkpoint;
   return createHash('sha256').update(canonicalJson(target)).digest('hex');
+}
+
+interface CheckpointBatch {
+  readonly merkleRoot: string;
+  readonly batchFromSeq: number;
+  readonly batchToSeq: number;
+  readonly leafCount: number;
+}
+
+/**
+ * The Merkle window for a v3 checkpoint: every event since the previous
+ * checkpoint, capped at the most recent MAX_MERKLE_BATCH events. The caller has
+ * already validated that `events` is the full dense chain from seq 0, so the
+ * array index equals the seq.
+ */
+function checkpointBatch(events: readonly SecurityEvent[], previous?: EvidenceCheckpoint): CheckpointBatch {
+  const head = events.at(-1)!;
+  if (previous !== undefined && previous.seq > head.seq) {
+    throw new Error(`cannot create a checkpoint at seq ${head.seq} before the previous checkpoint at seq ${previous.seq}`);
+  }
+  let from = previous !== undefined ? previous.seq + 1 : 0;
+  if (head.seq - from + 1 > MAX_MERKLE_BATCH) from = head.seq - MAX_MERKLE_BATCH + 1;
+  if (from < 0) from = 0;
+  const hashes = events.slice(from, head.seq + 1).map((event) => event.eventHash);
+  return {
+    merkleRoot: merkleRoot(hashes),
+    batchFromSeq: from,
+    batchToSeq: head.seq,
+    leafCount: hashes.length,
+  };
 }
 
 /**
  * Sign the chain head with the event signing keys (no new key, no new
- * authority). Defaults to v2. The chain must be the full dense chain from
- * seq 0: a checkpoint of a slice would be an unfalsifiable claim about a
+ * authority). Defaults to v3: the signed body also carries a Merkle root over
+ * the batch of event hashes, so every batch event has an inclusion proof at
+ * one post-quantum signature per batch. The chain must be the full dense chain
+ * from seq 0: a checkpoint of a slice would be an unfalsifiable claim about a
  * window. A missing ML-DSA private key throws before signing unless the caller
  * explicitly allows an ephemeral key.
  */
@@ -658,7 +753,7 @@ export function createCheckpoint(
   options: {
     previous?: EvidenceCheckpoint;
     now?: number;
-    version?: 1 | 2;
+    version?: 1 | 2 | 3;
     suite?: readonly SignatureAlgorithm[];
     privateKeys?: SignaturePrivateKeys;
     allowEphemeral?: boolean;
@@ -670,7 +765,7 @@ export function createCheckpoint(
   }
   const last = events.at(-1)!;
   const previousCheckpointDigest = options.previous !== undefined ? checkpointDigest(options.previous) : null;
-  const version = options.version ?? 2;
+  const version = options.version ?? 3;
 
   if (version === 1) {
     const body = {
@@ -692,9 +787,8 @@ export function createCheckpoint(
   const suite = options.suite !== undefined ? canonicalSuite(options.suite) : signatureSuiteFromEnv();
   const privateKeys = options.privateKeys
     ?? eventSigningKeys({ allowEphemeral: options.allowEphemeral ?? false }).private;
-  const body: Record<string, unknown> & { signatureSuite: readonly SignatureAlgorithm[] } = {
+  const common: Record<string, unknown> & { signatureSuite: readonly SignatureAlgorithm[] } = {
     type: 'asl-anchor-checkpoint',
-    version: 2,
     seq: last.seq,
     headHash: last.eventHash,
     eventCount: events.length,
@@ -702,8 +796,14 @@ export function createCheckpoint(
     previousCheckpointDigest,
     signatureSuite: suite,
   };
+  if (version === 2) {
+    const body = { ...common, version: 2 };
+    const signatures = signSignatureMap(body, privateKeys);
+    return { ...body, signatures } as EvidenceCheckpointV2;
+  }
+  const body = { ...common, version: 3, ...checkpointBatch(events, options.previous) };
   const signatures = signSignatureMap(body, privateKeys);
-  return { ...body, signatures } as EvidenceCheckpointV2;
+  return { ...body, signatures } as EvidenceCheckpointV3;
 }
 
 export interface CheckpointVerification {
@@ -775,12 +875,8 @@ function authenticateCheckpoint(
   } catch {
     suite = [];
   }
-  const check = verifySignatureMap(
-    checkpointBodyV2(checkpoint),
-    checkpoint.signatures,
-    publicKeys,
-    required,
-  );
+  const body = checkpoint.version === 3 ? checkpointBodyV3(checkpoint) : checkpointBodyV2(checkpoint);
+  const check = verifySignatureMap(body, checkpoint.signatures, publicKeys, required);
   return {
     errors: check.errors,
     legacy: false,
@@ -789,15 +885,97 @@ function authenticateCheckpoint(
   };
 }
 
+/** Structural checks shared by the chain verifier and the standalone verifier. */
+function checkpointStructureErrors(checkpoint: EvidenceCheckpoint): string[] {
+  const errors: string[] = [];
+  if (!Number.isSafeInteger(checkpoint.seq) || checkpoint.seq < 0) errors.push('checkpoint seq is not a non-negative integer');
+  if (typeof checkpoint.headHash !== 'string' || !SHA256_HEX.test(checkpoint.headHash)) errors.push('checkpoint headHash is not a sha256 hex digest');
+  if (!Number.isSafeInteger(checkpoint.eventCount) || checkpoint.eventCount <= 0) errors.push('checkpoint eventCount is not a positive integer');
+  if (typeof checkpoint.createdAt !== 'number' || !Number.isFinite(checkpoint.createdAt)) errors.push('checkpoint createdAt is not a finite number');
+  if (checkpoint.previousCheckpointDigest !== null && (typeof checkpoint.previousCheckpointDigest !== 'string' || !SHA256_HEX.test(checkpoint.previousCheckpointDigest))) {
+    errors.push('checkpoint previousCheckpointDigest is neither null nor a sha256 hex digest');
+  }
+
+  if (checkpoint.version === 3) {
+    if (typeof checkpoint.merkleRoot !== 'string' || !SHA256_HEX.test(checkpoint.merkleRoot)) {
+      errors.push('checkpoint merkleRoot is not a sha256 hex digest');
+    }
+    const numeric =
+      Number.isSafeInteger(checkpoint.batchFromSeq) && checkpoint.batchFromSeq >= 0
+      && Number.isSafeInteger(checkpoint.batchToSeq) && checkpoint.batchToSeq >= 0
+      && Number.isSafeInteger(checkpoint.leafCount) && checkpoint.leafCount >= 0;
+    if (!numeric) {
+      errors.push('checkpoint merkle batch fields are not non-negative integers');
+    } else {
+      if (checkpoint.batchToSeq !== checkpoint.seq) errors.push('checkpoint batchToSeq does not equal seq');
+      if (checkpoint.leafCount > MAX_MERKLE_BATCH) {
+        errors.push(`checkpoint leafCount ${checkpoint.leafCount} exceeds the batch cap ${MAX_MERKLE_BATCH}`);
+      }
+      if (checkpoint.leafCount === 0) {
+        if (checkpoint.batchFromSeq !== checkpoint.batchToSeq + 1) {
+          errors.push('an empty checkpoint batch must have batchFromSeq = batchToSeq + 1');
+        }
+        if (checkpoint.merkleRoot !== EMPTY_MERKLE_ROOT) {
+          errors.push('an empty checkpoint batch must use the RFC 6962 empty-tree root');
+        }
+      } else if (checkpoint.batchFromSeq + checkpoint.leafCount - 1 !== checkpoint.batchToSeq) {
+        errors.push('checkpoint batchFromSeq + leafCount - 1 does not equal batchToSeq');
+      }
+    }
+  }
+  return errors;
+}
+
+function checkpointKeys(options: {
+  publicKey?: KeyObject;
+  publicKeys?: SignaturePublicKeys;
+}): SignaturePublicKeys {
+  const explicitKeys = options.publicKeys !== undefined || options.publicKey !== undefined;
+  const publicKeys: SignaturePublicKeys = { ...(options.publicKeys ?? {}) };
+  if (options.publicKey !== undefined) publicKeys.ed25519 = options.publicKey;
+  return explicitKeys ? publicKeys : eventPublicKeys();
+}
+
+/**
+ * Verify a checkpoint's shape and signature suite without binding it to a
+ * chain. v3 additionally checks that the Merkle window arithmetic is
+ * self-consistent; it cannot recompute the root without the batch events.
+ * Use `verifyCheckpoint` whenever the chain is available.
+ */
+export function verifyCheckpointBare(
+  checkpoint: EvidenceCheckpoint,
+  options: {
+    publicKey?: KeyObject;
+    publicKeys?: SignaturePublicKeys;
+    allowLegacy?: boolean;
+    required?: readonly SignatureAlgorithm[];
+  } = {},
+): CheckpointVerification {
+  if (!isRecord(checkpoint) || checkpoint.type !== 'asl-anchor-checkpoint') {
+    return checkpointResult(false, ['checkpoint type is not asl-anchor-checkpoint']);
+  }
+  const version = (checkpoint as { version?: unknown }).version;
+  if (version !== 1 && version !== 2 && version !== 3) {
+    return checkpointResult(false, [`unsupported checkpoint version ${String(version)}`]);
+  }
+  const structure = checkpointStructureErrors(checkpoint);
+  if (structure.length > 0) return checkpointResult(false, structure);
+  const allowLegacy = options.allowLegacy === true;
+  const required = options.required ?? requiredSignaturesFromEnv();
+  const auth = authenticateCheckpoint(checkpoint, checkpointKeys(options), required, allowLegacy);
+  return checkpointResult(auth.errors.length === 0, auth.errors, auth.legacy, auth.postQuantum, auth.algorithms);
+}
+
 /**
  * Verify a checkpoint against a full chain. Refuses: structural garbage, a bad
  * or missing signature, a chain that is not the full dense chain, a chain
  * shorter than the checkpoint (truncation), a chain whose event at the
  * checkpointed seq hashes differently (rewrite), a broken checkpoint chain
  * (previous digest mismatch), and a same-seq fork against the previous
- * checkpoint.
+ * checkpoint. A v3 checkpoint additionally must reproduce its signed
+ * merkleRoot from the batch events.
  *
- * v1 requires `allowLegacy: true`. v2 verifies every suite entry. When
+ * v1 requires `allowLegacy: true`. v2 and v3 verify every suite entry. When
  * `previous` is supplied, its own signature map and full digest are verified
  * too (one step; no recursion).
  */
@@ -816,27 +994,16 @@ export function verifyCheckpoint(
     return checkpointResult(false, ['checkpoint type is not asl-anchor-checkpoint']);
   }
   const version = (checkpoint as { version?: unknown }).version;
-  if (version !== 1 && version !== 2) {
+  if (version !== 1 && version !== 2 && version !== 3) {
     return checkpointResult(false, [`unsupported checkpoint version ${String(version)}`]);
   }
   const typed = checkpoint as EvidenceCheckpoint;
-  const errors: string[] = [];
-
-  if (!Number.isSafeInteger(typed.seq) || typed.seq < 0) errors.push('checkpoint seq is not a non-negative integer');
-  if (typeof typed.headHash !== 'string' || !SHA256_HEX.test(typed.headHash)) errors.push('checkpoint headHash is not a sha256 hex digest');
-  if (!Number.isSafeInteger(typed.eventCount) || typed.eventCount <= 0) errors.push('checkpoint eventCount is not a positive integer');
-  if (typeof typed.createdAt !== 'number' || !Number.isFinite(typed.createdAt)) errors.push('checkpoint createdAt is not a finite number');
-  if (typed.previousCheckpointDigest !== null && (typeof typed.previousCheckpointDigest !== 'string' || !SHA256_HEX.test(typed.previousCheckpointDigest))) {
-    errors.push('checkpoint previousCheckpointDigest is neither null nor a sha256 hex digest');
-  }
+  const errors: string[] = [...checkpointStructureErrors(typed)];
   if (errors.length > 0) return checkpointResult(false, errors);
 
   const allowLegacy = options.allowLegacy === true;
   const required = options.required ?? requiredSignaturesFromEnv();
-  const explicitKeys = options.publicKeys !== undefined || options.publicKey !== undefined;
-  const publicKeys: SignaturePublicKeys = { ...(options.publicKeys ?? {}) };
-  if (options.publicKey !== undefined) publicKeys.ed25519 = options.publicKey;
-  const keys = explicitKeys ? publicKeys : eventPublicKeys();
+  const keys = checkpointKeys(options);
 
   const auth = authenticateCheckpoint(typed, keys, required, allowLegacy);
   errors.push(...auth.errors);
@@ -877,30 +1044,265 @@ export function verifyCheckpoint(
     errors.push(`checkpoint eventCount ${typed.eventCount} does not equal seq+1 (${typed.seq + 1})`);
   }
 
+  if (typed.version === 3) {
+    const batch = events.slice(typed.batchFromSeq, typed.batchToSeq + 1);
+    if (batch.length !== typed.leafCount) {
+      errors.push(`checkpoint batch ${typed.batchFromSeq}..${typed.batchToSeq} is not fully present in the chain`);
+    } else if (merkleRoot(batch.map((event) => event.eventHash)) !== typed.merkleRoot) {
+      errors.push('checkpoint merkleRoot does not match the batch events: the batch was rewritten');
+    }
+  }
+
   if (options.previous !== undefined) {
     const previous = options.previous;
     const previousVersion = isRecord(previous) ? (previous as { version?: unknown }).version : undefined;
-    if (!isRecord(previous) || previous.type !== 'asl-anchor-checkpoint' || (previousVersion !== 1 && previousVersion !== 2)) {
+    if (!isRecord(previous) || previous.type !== 'asl-anchor-checkpoint' || (previousVersion !== 1 && previousVersion !== 2 && previousVersion !== 3)) {
       errors.push('previous checkpoint is not a supported asl-anchor-checkpoint');
     } else {
       const previousTyped = previous as EvidenceCheckpoint;
-      const previousAuth = authenticateCheckpoint(previousTyped, keys, required, allowLegacy);
-      errors.push(...previousAuth.errors.map((error) => `previous checkpoint: ${error}`));
-      if (typed.previousCheckpointDigest !== checkpointDigest(previousTyped)) {
-        errors.push('checkpoint does not chain to the previous checkpoint (digest mismatch)');
-      }
-      if (typed.seq < previousTyped.seq) errors.push('checkpoint seq is before the previous checkpoint');
-      if (typed.seq === previousTyped.seq && typed.headHash !== previousTyped.headHash) {
-        errors.push(`checkpoint fork: same seq ${typed.seq} as the previous checkpoint with a different head hash`);
-      }
-      if (typed.seq > previousTyped.seq) {
-        const previousBound = events[previousTyped.seq];
-        if (!previousBound || previousBound.eventHash !== previousTyped.headHash) {
-          errors.push('the previous checkpoint no longer matches the chain: fork or rewrite detected');
+      const previousStructure = checkpointStructureErrors(previousTyped);
+      errors.push(...previousStructure.map((error) => `previous checkpoint: ${error}`));
+      if (previousStructure.length === 0) {
+        const previousAuth = authenticateCheckpoint(previousTyped, keys, required, allowLegacy);
+        errors.push(...previousAuth.errors.map((error) => `previous checkpoint: ${error}`));
+        if (typed.previousCheckpointDigest !== checkpointDigest(previousTyped)) {
+          errors.push('checkpoint does not chain to the previous checkpoint (digest mismatch)');
+        }
+        if (typed.seq < previousTyped.seq) errors.push('checkpoint seq is before the previous checkpoint');
+        if (typed.seq === previousTyped.seq && typed.headHash !== previousTyped.headHash) {
+          errors.push(`checkpoint fork: same seq ${typed.seq} as the previous checkpoint with a different head hash`);
+        }
+        if (typed.seq > previousTyped.seq) {
+          const previousBound = events[previousTyped.seq];
+          if (!previousBound || previousBound.eventHash !== previousTyped.headHash) {
+            errors.push('the previous checkpoint no longer matches the chain: fork or rewrite detected');
+          }
         }
       }
     }
   }
 
   return checkpointResult(errors.length === 0, errors, auth.legacy, auth.postQuantum, auth.algorithms);
+}
+
+// ---------------------------------------------------------------------------
+// Per-event inclusion evidence (ticket 27, ADR-047)
+// ---------------------------------------------------------------------------
+
+/** One RFC 6962 inclusion proof, bound to the event by seq and eventHash. */
+export interface InclusionProof {
+  readonly seq: number;
+  readonly eventHash: string;
+  readonly index: number;
+  readonly path: readonly string[];
+}
+
+/**
+ * The proof-bearing evidence artifact: the full signed v3 checkpoint plus one
+ * inclusion proof per batch event. The checkpoint carries the root and its
+ * signature; the proofs are deterministic, so the artifact itself needs no
+ * signature. A tampered proof, event, root, or checkpoint fails verification.
+ */
+export interface EvidenceInclusion {
+  readonly type: 'asl-evidence-inclusion';
+  readonly version: 1;
+  readonly checkpoint: EvidenceCheckpointV3;
+  readonly proofs: readonly InclusionProof[];
+}
+
+export interface InclusionVerification {
+  readonly valid: boolean;
+  readonly errors: readonly string[];
+  readonly proofCount: number;
+  readonly postQuantum: boolean;
+  readonly checkpoint: CheckpointVerification;
+}
+
+/**
+ * Build inclusion evidence for every event in the checkpoint's batch. Refuses a
+ * non-v3 checkpoint, a missing or duplicate batch event, and events that do
+ * not reproduce the checkpoint's signed merkleRoot (proving a different batch
+ * would be a false attestation).
+ */
+export function createInclusionEvidence(
+  events: readonly SecurityEvent[],
+  checkpoint: EvidenceCheckpoint,
+): EvidenceInclusion {
+  const version = isRecord(checkpoint) ? (checkpoint as { version?: unknown }).version : undefined;
+  if (version !== 3) {
+    throw new Error('inclusion evidence requires a v3 checkpoint with a merkleRoot');
+  }
+  const typed = checkpoint as EvidenceCheckpointV3;
+  const structure = checkpointStructureErrors(typed);
+  if (structure.length > 0) {
+    throw new Error(`inclusion evidence refused: the checkpoint is malformed: ${structure.join('; ')}`);
+  }
+
+  const bySeq = new Map<number, SecurityEvent>();
+  for (const event of events) {
+    if (bySeq.has(event.seq)) {
+      throw new Error(`inclusion evidence requires one event per seq; duplicate seq ${event.seq}`);
+    }
+    bySeq.set(event.seq, event);
+  }
+  const batch: SecurityEvent[] = [];
+  for (let seq = typed.batchFromSeq; seq <= typed.batchToSeq; seq++) {
+    const event = bySeq.get(seq);
+    if (event === undefined) {
+      throw new Error(`inclusion evidence requires every event in the batch: seq ${seq} is missing`);
+    }
+    batch.push(event);
+  }
+  if (batch.length !== typed.leafCount) {
+    throw new Error(`inclusion evidence batch has ${batch.length} events but the checkpoint claims ${typed.leafCount} leaves`);
+  }
+  const hashes = batch.map((event) => event.eventHash);
+  if (merkleRoot(hashes) !== typed.merkleRoot) {
+    throw new Error('inclusion evidence refused: the batch events do not reproduce the checkpoint merkleRoot');
+  }
+  const tree = buildMerkleTree(hashes);
+  return {
+    type: 'asl-evidence-inclusion',
+    version: 1,
+    checkpoint: typed,
+    proofs: hashes.map((eventHash, index) => ({
+      seq: typed.batchFromSeq + index,
+      eventHash,
+      index,
+      path: tree.proof(index).path,
+    })),
+  };
+}
+
+/**
+ * Verify the signed checkpoint and every inclusion proof in the artifact, then
+ * cross-check the supplied events: an in-batch event without a proof, an
+ * eventHash that disagrees with its proof, or a supplied checkpoint head that
+ * disagrees with the checkpoint all fail. Extra proofs (a slice verification)
+ * are verified standalone against their stored eventHash. Events outside the
+ * batch are the bundle verifier's job.
+ */
+export function verifyInclusionEvidence(
+  artifact: EvidenceInclusion,
+  events: readonly SecurityEvent[],
+  options: {
+    publicKey?: KeyObject;
+    publicKeys?: SignaturePublicKeys;
+    allowLegacy?: boolean;
+    required?: readonly SignatureAlgorithm[];
+  } = {},
+): InclusionVerification {
+  const fail = (message: string): InclusionVerification => ({
+    valid: false,
+    errors: [message],
+    proofCount: 0,
+    postQuantum: false,
+    checkpoint: checkpointResult(false, [message]),
+  });
+
+  const raw: unknown = artifact;
+  if (!isRecord(raw) || raw.type !== 'asl-evidence-inclusion') {
+    return fail('inclusion evidence type is not asl-evidence-inclusion');
+  }
+  if (raw.version !== 1) {
+    return fail(`unsupported inclusion evidence version ${String(raw.version)}`);
+  }
+  const rawCheckpoint = raw.checkpoint;
+  if (!isRecord(rawCheckpoint) || (rawCheckpoint as { version?: unknown }).version !== 3) {
+    return fail('inclusion evidence requires a v3 checkpoint with a merkleRoot');
+  }
+  const checkpoint = rawCheckpoint as unknown as EvidenceCheckpointV3;
+  const bare = verifyCheckpointBare(checkpoint, options);
+  if (!bare.valid) {
+    return {
+      valid: false,
+      errors: bare.errors,
+      proofCount: 0,
+      postQuantum: bare.postQuantum,
+      checkpoint: bare,
+    };
+  }
+
+  const rawProofs = raw.proofs;
+  if (!Array.isArray(rawProofs)) {
+    return {
+      valid: false,
+      errors: ['inclusion evidence has no proofs array'],
+      proofCount: 0,
+      postQuantum: bare.postQuantum,
+      checkpoint: bare,
+    };
+  }
+
+  const errors: string[] = [];
+  const eventsBySeq = new Map<number, SecurityEvent>();
+  for (const event of events) {
+    if (eventsBySeq.has(event.seq)) errors.push(`duplicate supplied event seq ${event.seq}`);
+    eventsBySeq.set(event.seq, event);
+  }
+
+  const proofSeqs = new Set<number>();
+  let proofCount = 0;
+  for (const rawProof of rawProofs as readonly unknown[]) {
+    if (!isRecord(rawProof)) {
+      errors.push('inclusion proof is not an object');
+      continue;
+    }
+    const { seq, eventHash, index, path } = rawProof as Partial<InclusionProof>;
+    if (!Number.isSafeInteger(seq) || seq === undefined || seq < 0) {
+      errors.push('inclusion proof seq is not a non-negative integer');
+      continue;
+    }
+    if (typeof eventHash !== 'string' || !SHA256_HEX.test(eventHash)) {
+      errors.push(`inclusion proof for seq ${seq} has no sha256 eventHash`);
+      continue;
+    }
+    if (!Number.isSafeInteger(index) || index === undefined || index < 0) {
+      errors.push(`inclusion proof for seq ${seq} has no valid index`);
+      continue;
+    }
+    if (!Array.isArray(path)) {
+      errors.push(`inclusion proof for seq ${seq} has no path array`);
+      continue;
+    }
+    if (proofSeqs.has(seq)) {
+      errors.push(`duplicate inclusion proof for seq ${seq}`);
+      continue;
+    }
+    proofSeqs.add(seq);
+
+    if (seq < checkpoint.batchFromSeq || seq > checkpoint.batchToSeq) {
+      errors.push(`inclusion proof for seq ${seq} is outside the checkpoint batch ${checkpoint.batchFromSeq}..${checkpoint.batchToSeq}`);
+      continue;
+    }
+    if (index !== seq - checkpoint.batchFromSeq) {
+      errors.push(`inclusion proof for seq ${seq} has index ${index}, expected ${seq - checkpoint.batchFromSeq}`);
+      continue;
+    }
+    const supplied = eventsBySeq.get(seq);
+    if (supplied !== undefined && supplied.eventHash !== eventHash) {
+      errors.push(`seq ${seq}: proof eventHash does not match the supplied event`);
+    }
+    if (!verifyMerkleInclusion(eventHash, { index, path }, checkpoint.merkleRoot, checkpoint.leafCount)) {
+      errors.push(`seq ${seq}: inclusion proof does not verify against the signed merkleRoot`);
+    }
+    proofCount += 1;
+  }
+
+  for (const [seq, event] of eventsBySeq) {
+    if (seq >= checkpoint.batchFromSeq && seq <= checkpoint.batchToSeq && !proofSeqs.has(seq)) {
+      errors.push(`seq ${seq}: no inclusion proof in the artifact for an in-batch event`);
+    }
+    if (seq === checkpoint.seq && event.eventHash !== checkpoint.headHash) {
+      errors.push(`seq ${seq}: supplied event does not match the checkpoint head`);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    proofCount,
+    postQuantum: bare.postQuantum,
+    checkpoint: bare,
+  };
 }

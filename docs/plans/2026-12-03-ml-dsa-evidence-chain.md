@@ -3,7 +3,10 @@
 Revision 2, 2026-12-03. Supersedes revision 1 after EGM review.
 Tickets: `tickets/24-crypto-agility-ml-dsa.md`, `tickets/25-signature-suite-chain.md`.
 Target: Node >= 24.18.0. Native ML-DSA-87 requires OpenSSL 3.5.
-Status: ready for implementation.
+Status: shipped in 0.2.0. The phase-2 per-event gap was resolved after the
+release: a v3 checkpoint signs an RFC 6962 Merkle batch root and
+`asl-evidence-inclusion` carries one proof per event (ticket 27, ADR-047).
+This plan remains the v2 implementation of record.
 
 ## 0. Review disposition
 

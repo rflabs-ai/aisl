@@ -1,6 +1,6 @@
 # Ticket 27: per-event inclusion proofs via a Merkle batch root
 
-Status: open
+Status: done 2026-12-03 (ADR-047).
 Area: evidence / cryptography
 Source: 0.2.0 release, 2026-12-03. Per-event signatures remain Ed25519.
 
@@ -31,16 +31,63 @@ per batch.
 7. `AuditExport` stays Ed25519-only. The Merkle proof makes an exported set
    verifiable against a signed root; it does not make the export a v2 bundle.
 
+## AuditExport decision (2026-12-03)
+
+`AuditExport` is a **query response shape, not an evidence artifact**. It is
+not extended with the v2 bundle, a Merkle root, or inclusion proofs.
+
+- The evidence artifact is the v2 portable bundle (`EventLog.bundle()` /
+  `bundleFromEvents`), optionally accompanied by an `asl-evidence-inclusion`
+  artifact (the signed v3 checkpoint plus one proof per batch event).
+- `AuditExport` remains Ed25519-only, keeps its result-bound fields, and
+  requires `allowLegacy: true` plus an Ed25519 key to verify. That is a
+  deliberate deprecation as evidence, not an upgrade path.
+- An operator who needs court/incident-grade export takes the v2 bundle, not
+  the audit-query result. The CLI and docs name the bundle as the artifact.
+- Reason: an export is a filtered, paginated view. Giving it a root would
+  either sign a moving window or require a second signing key on the query
+  path, and it would still need the full v2 suite to be worth anything. The
+  bundle already is the full-suite artifact; the export keeps its one job
+  (authorized, tenant-scoped reading).
+
+Claim 21 states the deprecation; the `AuditExport` JSDoc points at the bundle.
+
 ## Acceptance
 
-- [ ] A v3 checkpoint with a Merkle root verifies with Ed25519 + ML-DSA-87.
-- [ ] Every event in the batch has an inclusion proof that verifies.
-- [ ] A tampered event, a wrong root, and a proof from another batch all fail.
-- [ ] v2 checkpoints still verify; v1 remains legacy behind `allowLegacy`.
-- [ ] A 1,000-event batch records proof size, sign time, and verify time.
-- [ ] Claims 19 and 39 and TM-004 say per-event inclusion is Merkle-bound, not
+- [x] A v3 checkpoint with a Merkle root verifies with Ed25519 + ML-DSA-87.
+- [x] Every event in the batch has an inclusion proof that verifies.
+- [x] A tampered event, a wrong root, and a proof from another batch all fail.
+- [x] v2 checkpoints still verify; v1 remains legacy behind `allowLegacy`.
+- [x] A 1,000-event batch records proof size, sign time, and verify time.
+- [x] Claims 19 and 39 and TM-004 say per-event inclusion is Merkle-bound, not
       per-event ML-DSA.
-- [ ] No new runtime dependency; `node:crypto` SHA-256 only.
+- [x] No new runtime dependency; `node:crypto` SHA-256 only.
+
+## Implementation (2026-12-03)
+
+- `src/merkle.ts`: RFC 6962 leaf/node hashing, a memoized tree per batch, and
+  `verifyMerkleInclusion`. `MAX_MERKLE_BATCH = 1,000`; empty batch root is
+  `SHA-256("")`.
+- `src/anchors.ts`: `EvidenceCheckpointV3` (`merkleRoot`, `batchFromSeq`,
+  `batchToSeq`, `leafCount`), `createCheckpoint` default v3,
+  `verifyCheckpoint` recomputes the root, `verifyCheckpointBare`,
+  `EvidenceInclusion`, `createInclusionEvidence`, `verifyInclusionEvidence`,
+  and `verifyAnchoredEvidence({ inclusion })`.
+- `src/cli.ts`: `evidence checkpoint` prints the batch, `evidence prove` writes
+  `asl-evidence-inclusion`, `evidence verify` auto-detects the artifact, and
+  the benchmark records `evidence.merkleAnchor`.
+- Tests: `tests/m19-merkle-inclusion.test.ts` (28 cases); h11's v2-specific
+  cases pin `version: 2` explicitly.
+- Measured at 1,000 events (2026-12-03, Node 24.18.0): 1,000 proofs, max path
+  10 siblings, 319,488 raw sibling bytes (about 320 per proof), 780,709 bytes
+  of proof JSON, 787,461-byte artifact; inclusion build 12.295 ms, verify
+  28.111 ms; v3 checkpoint sign 5.775 ms, verify 4.713 ms.
+
+## AuditExport resolution
+
+Deprecated as an evidence artifact; see the decision section above. No code
+was added to `AuditExport`; the JSDoc, Claim 21, and DEPLOYMENT.md name the v2
+bundle (plus the inclusion artifact) as the evidence export.
 
 ## Notes
 

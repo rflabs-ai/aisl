@@ -1,6 +1,7 @@
 # Ticket 24: Ed25519 is no longer a long-term anchor; move new evidence anchors to ML-DSA
 
-Status: implemented 2026-12-03 in 0.2.0 (ADR-046); phase-2 decision open.
+Status: implemented 2026-12-03 in 0.2.0 (ADR-046); phase-2 Merkle root landed
+2026-12-03 (ADR-047, ticket 27); per-event ML-DSA signatures remain open.
 Area: cryptography / evidence plane
 Source: NSA CSA PP-26-4956 (2026-12-01), research note `notes-vault/research/ed25519-nsa-advisory/FINDINGS.md`.
 
@@ -46,6 +47,15 @@ sign 0.862 ms, verify 0.484 ms; both artifacts verified. Recorded in
 Phase 2 trigger: event volume above 10,000 events/day or the first deployment
 that needs per-event provenance, whichever comes first. Phase 2 chooses per-event ML-DSA or a Merkle batch root signed per
 checkpoint.
+
+**Resolved 2026-12-03:** phase 2 chose the Merkle batch root (ticket 27,
+ADR-047). A v3 checkpoint signs an RFC 6962 root over at most 1,000 event
+hashes and `asl-evidence-inclusion` carries one proof per batch event; measured
+at 1,000 events: 1,000 proofs, max path 10, 319,488 raw sibling bytes, build
+12.295 ms, verify 28.111 ms, v3 checkpoint sign 5.775 ms / verify 4.713 ms
+(`evidence.merkleAnchor`). Per-event ML-DSA signatures remain open, trigger
+unchanged (10,000 events/day or a deployment that needs a per-event
+post-quantum signature).
 
 ## Notes
 

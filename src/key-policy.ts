@@ -24,6 +24,7 @@
  */
 
 import {
+  assertCryptoRuntime,
   assertSuitePolicy,
   requiredSignaturesFromEnv,
   signatureSuiteFromEnv,
@@ -185,6 +186,8 @@ export interface KeyPolicyDeps {
  */
 export function assertDurableKeys(mode: KeyMode, deps: KeyPolicyDeps = {}): void {
   if (mode === 'demo') return;
+  // A long-lived seam also needs a runtime that can do native ML-DSA-87.
+  assertCryptoRuntime();
   const env = deps.env ?? process.env;
   const write = signatureSuiteFromEnv({ ...env });
   const required = requiredSignaturesFromEnv({ ...env });

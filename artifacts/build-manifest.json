@@ -1,9 +1,9 @@
 {
   "type": "asl-build-manifest",
   "version": 2,
-  "gitHead": "553067a4e5ee2207ff529e99c07dada6f071d80b",
+  "gitHead": "c7f8b4f4013cb03f509b0215da22c217d33c3b96",
   "source": {
-    "treeDigest": "sha256-6a6eee3cf8be4e0f41d2af94e76590562f8fb9ab3de896fa63a9e6c14b23b340"
+    "treeDigest": "sha256-42f27a08c8ba1fee9d33bbbfaae07e121fee1e9818b2106727b43e6acb95d130"
   },
   "dependencies": {
     "sbomDigest": "sha256-61c5811ebf1e40a31ad4ab84d3102651856fb64bd2b8b72226f367db3e0db567",
@@ -17,7 +17,7 @@
     "tests": true,
     "supplyChain": true
   },
-  "issuedAt": "2026-12-03T19:38:13.012Z",
+  "issuedAt": "2026-12-03T19:41:53.701Z",
   "issuedBy": "dev key 2026-09-29 + ml-dsa-87 2026-12-03",
   "signatureSuite": [
     "ed25519",

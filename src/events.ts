@@ -389,14 +389,11 @@ export function eventSigningKeyPair(): SigningKeyPair {
 }
 
 export function eventPublicKey(): KeyObject {
-  const key = eventPublicKeys().ed25519;
-  if (key === undefined) {
-    throw new Error(
-      'Ed25519 event public key is unavailable: set EVENT_SIGNING_PUBLIC_KEY_PEM '
-      + '(or EVENT_SIGNING_PRIVATE_KEY_PEM so it can be derived)',
-    );
-  }
-  return key;
+  // Wrapper over the Ed25519 event pair: without env vars it returns the same
+  // ephemeral key that signs this process's events (historical behavior), so
+  // an in-process demo/status check is meaningful. Verification against a
+  // chain signed by another process still fails closed on a key mismatch.
+  return eventSigningKeyPair().publicKey;
 }
 
 export function signEventBody(

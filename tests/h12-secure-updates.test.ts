@@ -8,8 +8,9 @@
  * rollback — and the canary halt is sticky. Each refusal has a distinct
  * reason; no serialized state/grant/descriptor carries key material.
  *
- * These tests were written BEFORE src/updates.ts existed (red-confirmed)
- * per the H12 kickoff contract.
+ * v2 is the default: the descriptor and the embedded manifest each carry a
+ * signed suite, and both must verify. v1 (Ed25519 only) is legacy and requires
+ * an explicit opt-in on every read path.
  */
 
 import { describe, test } from 'node:test';
@@ -24,7 +25,9 @@ import {
   computeTreeDigest,
   sbomDigest,
   signManifest,
+  signManifestV2,
   type BuildManifestV1,
+  type BuildManifestV2,
 } from '../src/supply-chain.ts';
 import {
   applyUpdate,
@@ -32,11 +35,15 @@ import {
   promoteUpdate,
   rollbackUpdate,
   signRollbackGrant,
+  signRollbackGrantV2,
   signUpdate,
+  signUpdateV2,
   verifyDescriptor,
   verifyUpdate,
-  type RollbackGrant,
-  type UpdateDescriptor,
+  type RollbackGrantV1,
+  type RollbackGrantV2,
+  type UpdateDescriptorV1,
+  type UpdateDescriptorV2,
 } from '../src/updates.ts';
 
 function pemOf(key: KeyObject): string {
@@ -46,10 +53,14 @@ function pemOf(key: KeyObject): string {
   return typeof exported === 'string' ? exported : exported.toString('utf8');
 }
 
-const KP = generateKeyPairSync('ed25519');
-const PRIVATE_PEM = pemOf(KP.privateKey);
-const PUBLIC_PEM = pemOf(KP.publicKey);
-const OTHER_PUBLIC_PEM = pemOf(generateKeyPairSync('ed25519').publicKey);
+const ED = generateKeyPairSync('ed25519');
+const ML = generateKeyPairSync('ml-dsa-87');
+const ED_PRIVATE_PEM = pemOf(ED.privateKey);
+const ED_PUBLIC_PEM = pemOf(ED.publicKey);
+const PRIVATE = { ed25519: ED.privateKey, 'ml-dsa-87': ML.privateKey };
+const PUBLIC_KEYS = { ed25519: ED.publicKey, 'ml-dsa-87': ML.publicKey };
+const OTHER_PUBLIC_KEYS = { ed25519: generateKeyPairSync('ed25519').publicKey, 'ml-dsa-87': ML.publicKey };
+const SUITE = ['ed25519', 'ml-dsa-87'] as const;
 
 /** A real git fixture repo: verifyUpdate recomputes tree + SBOM digests from it. */
 function fixtureRepo(): string {
@@ -72,7 +83,22 @@ function fixtureRepo(): string {
   return dir;
 }
 
-function manifestFor(dir: string, gate?: BuildManifestV1['gate']): BuildManifestV1 {
+function manifestV2(dir: string, gate?: BuildManifestV2['gate']): BuildManifestV2 {
+  const sbom = computeSbom(dir);
+  return {
+    type: 'asl-build-manifest',
+    version: 2,
+    gitHead: null,
+    source: { treeDigest: computeTreeDigest(dir) },
+    dependencies: { sbomDigest: sbomDigest(sbom), runtimeDeps: ['jose'] },
+    gate: gate ?? { typecheck: true, tests: true, supplyChain: true },
+    issuedAt: '2026-10-01T00:00:00.000Z',
+    issuedBy: 'h12-test',
+    signatureSuite: SUITE,
+  };
+}
+
+function manifestV1(dir: string): BuildManifestV1 {
   const sbom = computeSbom(dir);
   return {
     type: 'asl-build-manifest',
@@ -80,7 +106,7 @@ function manifestFor(dir: string, gate?: BuildManifestV1['gate']): BuildManifest
     gitHead: null,
     source: { treeDigest: computeTreeDigest(dir) },
     dependencies: { sbomDigest: sbomDigest(sbom), runtimeDeps: ['jose'] },
-    gate: gate ?? { typecheck: true, tests: true, supplyChain: true },
+    gate: { typecheck: true, tests: true, supplyChain: true },
     issuedAt: '2026-10-01T00:00:00.000Z',
     issuedBy: 'h12-test',
   };
@@ -88,22 +114,69 @@ function manifestFor(dir: string, gate?: BuildManifestV1['gate']): BuildManifest
 
 function descriptorFor(
   dir: string,
-  opts: { releaseVersion?: number; stages?: number[]; channel?: string; gate?: BuildManifestV1['gate'] } = {},
-): { descriptor: UpdateDescriptor; manifestSig: string } {
-  const manifest = manifestFor(dir, opts.gate);
-  const manifestSig = signManifest(manifest, PRIVATE_PEM);
-  const descriptor: UpdateDescriptor = {
+  opts: { releaseVersion?: number; stages?: number[]; channel?: string; gate?: BuildManifestV2['gate'] } = {},
+): { descriptor: UpdateDescriptorV2; manifestSignatures: ReturnType<typeof signManifestV2> } {
+  const manifest = manifestV2(dir, opts.gate);
+  const manifestSignatures = signManifestV2(manifest, PRIVATE);
+  const descriptor: UpdateDescriptorV2 = {
     type: 'asl-update',
-    version: 1,
+    version: 2,
     releaseVersion: opts.releaseVersion ?? 1,
     channel: opts.channel ?? 'stable',
     stages: opts.stages ?? [1, 100],
     manifest,
-    manifestSignature: manifestSig,
+    manifestSignatures,
+    issuedAt: '2026-10-01T00:00:00.000Z',
+    issuedBy: 'h12-test',
+    signatureSuite: SUITE,
+  };
+  return { descriptor, manifestSignatures };
+}
+
+function legacyDescriptorFor(dir: string, releaseVersion = 1): UpdateDescriptorV1 {
+  const manifest = manifestV1(dir);
+  return {
+    type: 'asl-update',
+    version: 1,
+    releaseVersion,
+    channel: 'stable',
+    stages: [1, 100],
+    manifest,
+    manifestSignature: signManifest(manifest, ED_PRIVATE_PEM),
     issuedAt: '2026-10-01T00:00:00.000Z',
     issuedBy: 'h12-test',
   };
-  return { descriptor, manifestSig };
+}
+
+function grantV2(
+  fields: { targetVersion: number; fromVersion: number; generation: number; reason?: string },
+): RollbackGrantV2 {
+  return {
+    type: 'asl-rollback-grant',
+    version: 2,
+    targetVersion: fields.targetVersion,
+    fromVersion: fields.fromVersion,
+    generation: fields.generation,
+    reason: fields.reason ?? 'canary regression',
+    issuedAt: '2026-10-01T00:00:00.000Z',
+    issuedBy: 'h12-test',
+    signatureSuite: SUITE,
+  };
+}
+
+function grantV1(
+  fields: { targetVersion: number; fromVersion: number; generation: number; reason?: string },
+): RollbackGrantV1 {
+  return {
+    type: 'asl-rollback-grant',
+    version: 1,
+    targetVersion: fields.targetVersion,
+    fromVersion: fields.fromVersion,
+    generation: fields.generation,
+    reason: fields.reason ?? 'canary regression',
+    issuedAt: '2026-10-01T00:00:00.000Z',
+    issuedBy: 'h12-test',
+  };
 }
 
 function statePathIn(): { dir: string; statePath: string } {
@@ -112,27 +185,32 @@ function statePathIn(): { dir: string; statePath: string } {
 }
 
 describe('Update descriptor signature', () => {
-  test('round trip: a signed descriptor verifies with the release key', () => {
+  test('round trip: a v2 descriptor verifies with both keys', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir);
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      const result = verifyDescriptor(descriptor, sig, PUBLIC_PEM);
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      const result = verifyDescriptor(descriptor, sig, { publicKeys: PUBLIC_KEYS });
       assert.equal(result.valid, true, result.reason);
+      assert.equal(result.legacy, false);
+      assert.equal(result.postQuantum, true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('tampered descriptor, wrong key, and garbage signature all refuse with bad-signature', () => {
+  test('tampered descriptor, wrong key, and a corrupt signature all refuse', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir);
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      const tampered: UpdateDescriptor = { ...descriptor, channel: 'attacker' };
-      assert.equal(verifyDescriptor(tampered, sig, PUBLIC_PEM).reason, 'bad-signature');
-      assert.equal(verifyDescriptor(descriptor, sig, OTHER_PUBLIC_PEM).reason, 'bad-signature');
-      assert.equal(verifyDescriptor(descriptor, 'AAA', PUBLIC_PEM).reason, 'bad-signature');
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      const tampered: UpdateDescriptorV2 = { ...descriptor, channel: 'attacker' };
+      assert.equal(verifyDescriptor(tampered, sig, { publicKeys: PUBLIC_KEYS }).reason, 'bad-signature');
+      assert.equal(verifyDescriptor(descriptor, sig, { publicKeys: OTHER_PUBLIC_KEYS }).reason, 'bad-signature');
+      assert.equal(
+        verifyDescriptor(descriptor, { ...sig, ed25519: 'AAAA' }, { publicKeys: PUBLIC_KEYS }).reason,
+        'bad-signature',
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -142,31 +220,52 @@ describe('Update descriptor signature', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir);
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      assert.equal(verifyDescriptor({ type: 'evil', version: 1 }, sig, PUBLIC_PEM).reason, 'not-an-update');
-      assert.equal(verifyDescriptor({ ...descriptor, type: 'asl-build-manifest' }, sig, PUBLIC_PEM).reason, 'not-an-update');
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      assert.equal(verifyDescriptor({ type: 'evil', version: 2 }, sig, { publicKeys: PUBLIC_KEYS }).reason, 'not-an-update');
+      assert.equal(
+        verifyDescriptor({ ...descriptor, type: 'asl-build-manifest' }, sig, { publicKeys: PUBLIC_KEYS }).reason,
+        'not-an-update',
+      );
       for (const stages of [[], [100, 10], [50], [10, 10], [0, 100], [10, 101], ['1', 100]]) {
         const bad = { ...descriptor, stages };
-        assert.equal(verifyDescriptor(bad, sig, PUBLIC_PEM).reason, 'bad-stages', `stages=${JSON.stringify(stages)}`);
+        assert.equal(verifyDescriptor(bad, sig, { publicKeys: PUBLIC_KEYS }).reason, 'bad-stages', `stages=${JSON.stringify(stages)}`);
       }
       for (const releaseVersion of [0, -1, 1.5, '2']) {
         const bad = { ...descriptor, releaseVersion };
-        assert.equal(verifyDescriptor(bad, sig, PUBLIC_PEM).reason, 'bad-version', `releaseVersion=${String(releaseVersion)}`);
+        assert.equal(verifyDescriptor(bad, sig, { publicKeys: PUBLIC_KEYS }).reason, 'bad-version', `releaseVersion=${String(releaseVersion)}`);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('a missing verification key refuses with no-verification-key — never a pass', () => {
+  test('a missing verification key refuses with missing-public-key — never a pass', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir);
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      assert.equal(verifyDescriptor(descriptor, sig, '').reason, 'no-verification-key');
-      const chain = verifyUpdate(descriptor, sig, { publicKeyPem: '', repoRoot: dir });
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      assert.equal(verifyDescriptor(descriptor, sig, {}).reason, 'missing-public-key');
+      const chain = verifyUpdate(descriptor, sig, { repoRoot: dir });
       assert.equal(chain.valid, false);
-      assert.equal(chain.reason, 'no-verification-key');
+      assert.equal(chain.reason, 'missing-public-key');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('dropping either descriptor signature fails with the named algorithm', () => {
+    const dir = fixtureRepo();
+    try {
+      const { descriptor } = descriptorFor(dir);
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      for (const algorithm of ['ed25519', 'ml-dsa-87'] as const) {
+        const partial = { ...sig };
+        delete partial[algorithm];
+        const result = verifyDescriptor(descriptor, partial, { publicKeys: PUBLIC_KEYS });
+        assert.equal(result.valid, false);
+        assert.equal(result.reason, 'missing-signature');
+        assert.match(result.detail ?? '', new RegExp(`missing-signature: ${algorithm}`));
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -174,13 +273,32 @@ describe('Update descriptor signature', () => {
 });
 
 describe('Chain: descriptor -> build manifest -> live tree', () => {
-  test('the full chain verifies against the live fixture repo', () => {
+  test('the full v2 chain verifies against the live fixture repo', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir);
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      const result = verifyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir });
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      const result = verifyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir });
       assert.equal(result.valid, true, `${result.reason ?? ''} ${result.detail ?? ''}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('dropping either nested manifest signature fails as manifest-rejected', () => {
+    const dir = fixtureRepo();
+    try {
+      for (const algorithm of ['ed25519', 'ml-dsa-87'] as const) {
+        const { descriptor } = descriptorFor(dir);
+        const partial = { ...descriptor.manifestSignatures };
+        delete partial[algorithm];
+        const withPartial = { ...descriptor, manifestSignatures: partial };
+        const sig = signUpdateV2(withPartial, PRIVATE);
+        const result = verifyUpdate(withPartial, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir });
+        assert.equal(result.valid, false);
+        assert.equal(result.reason, 'manifest-rejected');
+        assert.equal(result.detail, 'missing-signature');
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -190,9 +308,12 @@ describe('Chain: descriptor -> build manifest -> live tree', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir);
-      const forged: UpdateDescriptor = { ...descriptor, manifestSignature: 'AAAA' };
-      const sig = signUpdate(forged, PRIVATE_PEM);
-      const result = verifyUpdate(forged, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir });
+      const forged: UpdateDescriptorV2 = {
+        ...descriptor,
+        manifestSignatures: { ...descriptor.manifestSignatures, ed25519: 'AAAA' },
+      };
+      const sig = signUpdateV2(forged, PRIVATE);
+      const result = verifyUpdate(forged, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir });
       assert.equal(result.valid, false);
       assert.equal(result.reason, 'manifest-rejected');
       assert.equal(result.detail, 'bad-signature');
@@ -205,10 +326,10 @@ describe('Chain: descriptor -> build manifest -> live tree', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir);
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
+      const sig = signUpdateV2(descriptor, PRIVATE);
       writeFileSync(join(dir, 'src', 'a.ts'), 'evil\n');
       git(['add', '.'], dir);
-      const result = verifyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir });
+      const result = verifyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir });
       assert.equal(result.valid, false);
       assert.equal(result.reason, 'manifest-rejected');
       assert.equal(result.detail, 'stale-source');
@@ -221,11 +342,85 @@ describe('Chain: descriptor -> build manifest -> live tree', () => {
     const dir = fixtureRepo();
     try {
       const { descriptor } = descriptorFor(dir, { gate: { typecheck: true, tests: true, supplyChain: false } });
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      const result = verifyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir });
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      const result = verifyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir });
       assert.equal(result.valid, false);
       assert.equal(result.reason, 'manifest-rejected');
       assert.equal(result.detail, 'gate-not-passed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a v2 descriptor embedding a v1 manifest is refused', () => {
+    const dir = fixtureRepo();
+    try {
+      const { descriptor } = descriptorFor(dir);
+      const mixed = { ...descriptor, manifest: manifestV1(dir) };
+      const result = verifyDescriptor(mixed, signUpdateV2(descriptor, PRIVATE), { publicKeys: PUBLIC_KEYS });
+      assert.equal(result.valid, false);
+      assert.equal(result.reason, 'signature-suite-mismatch');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a v1 descriptor embedding a v2 manifest is refused', () => {
+    const dir = fixtureRepo();
+    try {
+      const legacy = legacyDescriptorFor(dir);
+      const mixed = { ...legacy, manifest: manifestV2(dir) };
+      const result = verifyDescriptor(mixed, signUpdate(legacy, ED_PRIVATE_PEM), { publicKeyPem: ED_PUBLIC_PEM, allowLegacy: true });
+      assert.equal(result.valid, false);
+      assert.equal(result.reason, 'signature-suite-mismatch');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Legacy v1 descriptors and grants', () => {
+  test('a v1 descriptor verifies only with allowLegacy', () => {
+    const dir = fixtureRepo();
+    try {
+      const descriptor = legacyDescriptorFor(dir);
+      const sig = signUpdate(descriptor, ED_PRIVATE_PEM);
+
+      const refused = verifyDescriptor(descriptor, sig, { publicKeyPem: ED_PUBLIC_PEM });
+      assert.equal(refused.valid, false);
+      assert.equal(refused.reason, 'legacy-refused');
+
+      const legacy = verifyDescriptor(descriptor, sig, { publicKeyPem: ED_PUBLIC_PEM, allowLegacy: true });
+      assert.equal(legacy.valid, true, legacy.reason);
+      assert.equal(legacy.legacy, true);
+      assert.equal(legacy.postQuantum, false);
+
+      assert.equal(verifyUpdate(descriptor, sig, { publicKeyPem: ED_PUBLIC_PEM, repoRoot: dir }).reason, 'legacy-refused');
+      assert.equal(verifyUpdate(descriptor, sig, { publicKeyPem: ED_PUBLIC_PEM, repoRoot: dir, allowLegacy: true }).valid, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a v1 grant verifies only with allowLegacy', () => {
+    const dir = fixtureRepo();
+    const { statePath } = statePathIn();
+    try {
+      const v1 = descriptorFor(dir, { releaseVersion: 1 });
+      const v2 = descriptorFor(dir, { releaseVersion: 2 });
+      assert.equal(applyUpdate(v1.descriptor, signUpdateV2(v1.descriptor, PRIVATE), { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath }).ok, true);
+      assert.equal(applyUpdate(v2.descriptor, signUpdateV2(v2.descriptor, PRIVATE), { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath }).ok, true);
+
+      const grant = grantV1({ targetVersion: 1, fromVersion: 2, generation: 0 });
+      const grantSig = signRollbackGrant(grant, ED_PRIVATE_PEM);
+
+      const refused = rollbackUpdate(grant, grantSig, { publicKeyPem: ED_PUBLIC_PEM, statePath });
+      assert.equal(refused.ok, false);
+      assert.equal(refused.reason, 'legacy-refused');
+
+      const legacy = rollbackUpdate(grant, grantSig, { publicKeyPem: ED_PUBLIC_PEM, statePath, allowLegacy: true });
+      assert.equal(legacy.ok, true, legacy.reason);
+      assert.equal(legacy.state?.current?.releaseVersion, 1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -238,8 +433,8 @@ describe('Anti-rollback: the high-water mark never lowers', () => {
     const { statePath } = statePathIn();
     try {
       const { descriptor } = descriptorFor(dir, { releaseVersion: 1 });
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      const applied = applyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      const applied = applyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
       assert.equal(applied.ok, true, applied.reason);
       assert.equal(applied.state?.highWaterMark, 1);
       assert.equal(applied.state?.current?.releaseVersion, 1);
@@ -257,17 +452,17 @@ describe('Anti-rollback: the high-water mark never lowers', () => {
     const dir = fixtureRepo();
     const { statePath } = statePathIn();
     try {
-      const v1 = descriptorFor(dir, { releaseVersion: 1 });
-      const v2 = descriptorFor(dir, { releaseVersion: 2 });
-      const sig1 = signUpdate(v1.descriptor, PRIVATE_PEM);
-      const sig2 = signUpdate(v2.descriptor, PRIVATE_PEM);
-      assert.equal(applyUpdate(v1.descriptor, sig1, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath }).ok, true);
-      assert.equal(applyUpdate(v2.descriptor, sig2, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath }).ok, true);
+      const one = descriptorFor(dir, { releaseVersion: 1 });
+      const two = descriptorFor(dir, { releaseVersion: 2 });
+      const sig1 = signUpdateV2(one.descriptor, PRIVATE);
+      const sig2 = signUpdateV2(two.descriptor, PRIVATE);
+      assert.equal(applyUpdate(one.descriptor, sig1, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath }).ok, true);
+      assert.equal(applyUpdate(two.descriptor, sig2, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath }).ok, true);
 
-      const replay1 = applyUpdate(v1.descriptor, sig1, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const replay1 = applyUpdate(one.descriptor, sig1, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
       assert.equal(replay1.ok, false);
       assert.equal(replay1.reason, 'rollback-blocked');
-      const replay2 = applyUpdate(v2.descriptor, sig2, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const replay2 = applyUpdate(two.descriptor, sig2, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
       assert.equal(replay2.ok, false, 're-applying the current version is also a replay');
       assert.equal(replay2.reason, 'rollback-blocked');
       assert.equal(loadState(statePath).highWaterMark, 2, 'the mark neither moved nor lowered');
@@ -282,8 +477,8 @@ describe('Anti-rollback: the high-water mark never lowers', () => {
     try {
       writeFileSync(statePath, '{"highWaterMark": ');
       const { descriptor } = descriptorFor(dir, { releaseVersion: 1 });
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      const result = applyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      const result = applyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
       assert.equal(result.ok, false);
       assert.equal(result.reason, 'state-malformed');
       assert.match(readFileSync(statePath, 'utf8'), /highWaterMark/, 'the corrupt file is not overwritten');
@@ -299,8 +494,8 @@ describe('Staged rollout: canary, promotion, sticky halt', () => {
     const { statePath } = statePathIn();
     try {
       const { descriptor } = descriptorFor(dir, { releaseVersion: 1, stages: [10, 50, 100] });
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      assert.equal(applyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath }).ok, true);
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      assert.equal(applyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath }).ok, true);
 
       const halted = promoteUpdate({ statePath, healthOk: false });
       assert.equal(halted.ok, false);
@@ -322,8 +517,8 @@ describe('Staged rollout: canary, promotion, sticky halt', () => {
     const { statePath } = statePathIn();
     try {
       const { descriptor } = descriptorFor(dir, { releaseVersion: 1, stages: [10, 50, 100] });
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      applyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      applyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
 
       const s1 = promoteUpdate({ statePath, healthOk: true });
       assert.equal(s1.ok, true);
@@ -353,36 +548,53 @@ describe('Staged rollout: canary, promotion, sticky halt', () => {
 });
 
 describe('Emergency rollback: signed, single-use, mark preserved', () => {
-  function appliedPair(dir: string, statePath: string): { v1sig: string; v2sig: string; v1: UpdateDescriptor; v2: UpdateDescriptor } {
-    const v1 = descriptorFor(dir, { releaseVersion: 1 });
-    const v2 = descriptorFor(dir, { releaseVersion: 2 });
-    const v1sig = signUpdate(v1.descriptor, PRIVATE_PEM);
-    const v2sig = signUpdate(v2.descriptor, PRIVATE_PEM);
-    assert.equal(applyUpdate(v1.descriptor, v1sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath }).ok, true);
-    assert.equal(applyUpdate(v2.descriptor, v2sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath }).ok, true);
-    return { v1sig, v2sig, v1: v1.descriptor, v2: v2.descriptor };
+  function appliedPair(dir: string, statePath: string): { v1sig: ReturnType<typeof signUpdateV2>; v2sig: ReturnType<typeof signUpdateV2>; v1: UpdateDescriptorV2; v2: UpdateDescriptorV2 } {
+    const one = descriptorFor(dir, { releaseVersion: 1 });
+    const two = descriptorFor(dir, { releaseVersion: 2 });
+    const v1sig = signUpdateV2(one.descriptor, PRIVATE);
+    const v2sig = signUpdateV2(two.descriptor, PRIVATE);
+    assert.equal(applyUpdate(one.descriptor, v1sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath }).ok, true);
+    assert.equal(applyUpdate(two.descriptor, v2sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath }).ok, true);
+    return { v1sig, v2sig, v1: one.descriptor, v2: two.descriptor };
   }
 
-  test('a signed grant moves current back without lowering the mark, and cannot be replayed', () => {
+  test('a v2 grant moves current back without lowering the mark, and cannot be replayed', () => {
     const dir = fixtureRepo();
     const { statePath } = statePathIn();
     try {
       appliedPair(dir, statePath);
-      const grant: RollbackGrant = {
-        type: 'asl-rollback-grant', version: 1,
-        targetVersion: 1, fromVersion: 2, generation: 0,
-        reason: 'canary regression', issuedAt: '2026-10-01T00:00:00.000Z', issuedBy: 'h12-test',
-      };
-      const grantSig = signRollbackGrant(grant, PRIVATE_PEM);
-      const rolled = rollbackUpdate(grant, grantSig, { publicKeyPem: PUBLIC_PEM, statePath });
+      const grant = grantV2({ targetVersion: 1, fromVersion: 2, generation: 0 });
+      const grantSig = signRollbackGrantV2(grant, PRIVATE);
+      const rolled = rollbackUpdate(grant, grantSig, { publicKeys: PUBLIC_KEYS, statePath });
       assert.equal(rolled.ok, true, rolled.reason);
       assert.equal(rolled.state?.current?.releaseVersion, 1);
       assert.equal(rolled.state?.highWaterMark, 2, 'the mark never lowers');
       assert.equal(rolled.state?.rollout.status, 'none');
 
-      const replay = rollbackUpdate(grant, grantSig, { publicKeyPem: PUBLIC_PEM, statePath });
+      const replay = rollbackUpdate(grant, grantSig, { publicKeys: PUBLIC_KEYS, statePath });
       assert.equal(replay.ok, false, 'the grant names the exact from-version and works once');
       assert.equal(replay.reason, 'grant-mismatch');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('dropping either v2 grant signature fails with the named algorithm', () => {
+    const dir = fixtureRepo();
+    const { statePath } = statePathIn();
+    try {
+      appliedPair(dir, statePath);
+      const grant = grantV2({ targetVersion: 1, fromVersion: 2, generation: 0 });
+      const signature = signRollbackGrantV2(grant, PRIVATE);
+      for (const algorithm of ['ed25519', 'ml-dsa-87'] as const) {
+        const partial = { ...signature };
+        delete partial[algorithm];
+        const result = rollbackUpdate(grant, partial, { publicKeys: PUBLIC_KEYS, statePath });
+        assert.equal(result.ok, false);
+        assert.equal(result.reason, 'missing-signature');
+        assert.match(result.detail ?? '', new RegExp(`missing-signature: ${algorithm}`));
+      }
+      assert.equal(loadState(statePath).current?.releaseVersion, 2, 'a rejected grant mutated nothing');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -393,20 +605,15 @@ describe('Emergency rollback: signed, single-use, mark preserved', () => {
     const { statePath } = statePathIn();
     try {
       const { v2, v2sig } = appliedPair(dir, statePath);
-      const grant: RollbackGrant = {
-        type: 'asl-rollback-grant', version: 1,
-        targetVersion: 1, fromVersion: 2, generation: 0,
-        reason: 'regression', issuedAt: '2026-10-01T00:00:00.000Z', issuedBy: 'h12-test',
-      };
-      rollbackUpdate(grant, signRollbackGrant(grant, PRIVATE_PEM), { publicKeyPem: PUBLIC_PEM, statePath });
+      const grant = grantV2({ targetVersion: 1, fromVersion: 2, generation: 0, reason: 'regression' });
+      rollbackUpdate(grant, signRollbackGrantV2(grant, PRIVATE), { publicKeys: PUBLIC_KEYS, statePath });
 
-      const reapplied = applyUpdate(v2, v2sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const reapplied = applyUpdate(v2, v2sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
       assert.equal(reapplied.ok, false);
       assert.equal(reapplied.reason, 'rollback-blocked', 'the version rolled back FROM cannot be re-applied');
 
-      const v3 = descriptorFor(dir, { releaseVersion: 3 });
-      const v3sig = signUpdate(v3.descriptor, PRIVATE_PEM);
-      const next = applyUpdate(v3.descriptor, v3sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const three = descriptorFor(dir, { releaseVersion: 3 });
+      const next = applyUpdate(three.descriptor, signUpdateV2(three.descriptor, PRIVATE), { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
       assert.equal(next.ok, true, next.reason);
       assert.equal(next.state?.highWaterMark, 3);
     } finally {
@@ -419,40 +626,28 @@ describe('Emergency rollback: signed, single-use, mark preserved', () => {
     const { statePath } = statePathIn();
     try {
       appliedPair(dir, statePath); // current v2, mark 2, generation 0
-      const grantA: RollbackGrant = {
-        type: 'asl-rollback-grant', version: 1,
-        targetVersion: 1, fromVersion: 2, generation: 0,
-        reason: 'first rollback', issuedAt: '2026-10-01T00:00:00.000Z', issuedBy: 'h12-test',
-      };
-      const grantASig = signRollbackGrant(grantA, PRIVATE_PEM);
-      assert.equal(rollbackUpdate(grantA, grantASig, { publicKeyPem: PUBLIC_PEM, statePath }).ok, true);
+      const grantA = grantV2({ targetVersion: 1, fromVersion: 2, generation: 0, reason: 'first rollback' });
+      const grantASig = signRollbackGrantV2(grantA, PRIVATE);
+      assert.equal(rollbackUpdate(grantA, grantASig, { publicKeys: PUBLIC_KEYS, statePath }).ok, true);
 
       for (const releaseVersion of [3, 4]) {
         const next = descriptorFor(dir, { releaseVersion });
-        const applied = applyUpdate(next.descriptor, signUpdate(next.descriptor, PRIVATE_PEM), { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+        const applied = applyUpdate(next.descriptor, signUpdateV2(next.descriptor, PRIVATE), { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
         assert.equal(applied.ok, true, applied.reason);
       }
 
-      const grantB: RollbackGrant = {
-        type: 'asl-rollback-grant', version: 1,
-        targetVersion: 2, fromVersion: 4, generation: 1,
-        reason: 'second rollback', issuedAt: '2026-10-01T00:00:00.000Z', issuedBy: 'h12-test',
-      };
-      const viaB = rollbackUpdate(grantB, signRollbackGrant(grantB, PRIVATE_PEM), { publicKeyPem: PUBLIC_PEM, statePath });
+      const grantB = grantV2({ targetVersion: 2, fromVersion: 4, generation: 1, reason: 'second rollback' });
+      const viaB = rollbackUpdate(grantB, signRollbackGrantV2(grantB, PRIVATE), { publicKeys: PUBLIC_KEYS, statePath });
       assert.equal(viaB.ok, true, viaB.reason);
       assert.equal(viaB.state?.current?.releaseVersion, 2, 'current is back at grant A\'s from-version');
 
-      const replayA = rollbackUpdate(grantA, grantASig, { publicKeyPem: PUBLIC_PEM, statePath });
+      const replayA = rollbackUpdate(grantA, grantASig, { publicKeys: PUBLIC_KEYS, statePath });
       assert.equal(replayA.ok, false, 'a used grant must not revive when its from-version becomes current again');
       assert.equal(replayA.reason, 'grant-mismatch');
       assert.equal(loadState(statePath).current?.releaseVersion, 2, 'the replayed grant mutated nothing');
 
-      const grantC: RollbackGrant = {
-        type: 'asl-rollback-grant', version: 1,
-        targetVersion: 1, fromVersion: 2, generation: 2,
-        reason: 'fresh grant', issuedAt: '2026-10-01T00:00:00.000Z', issuedBy: 'h12-test',
-      };
-      const fresh = rollbackUpdate(grantC, signRollbackGrant(grantC, PRIVATE_PEM), { publicKeyPem: PUBLIC_PEM, statePath });
+      const grantC = grantV2({ targetVersion: 1, fromVersion: 2, generation: 2, reason: 'fresh grant' });
+      const fresh = rollbackUpdate(grantC, signRollbackGrantV2(grantC, PRIVATE), { publicKeys: PUBLIC_KEYS, statePath });
       assert.equal(fresh.ok, true, 'a fresh grant at the current generation still works');
       assert.equal(fresh.state?.current?.releaseVersion, 1);
     } finally {
@@ -465,26 +660,25 @@ describe('Emergency rollback: signed, single-use, mark preserved', () => {
     const { statePath } = statePathIn();
     try {
       appliedPair(dir, statePath);
-      const base: RollbackGrant = {
-        type: 'asl-rollback-grant', version: 1,
-        targetVersion: 1, fromVersion: 2, generation: 0,
-        reason: 'r', issuedAt: '2026-10-01T00:00:00.000Z', issuedBy: 'h12-test',
-      };
-      const sig = signRollbackGrant(base, PRIVATE_PEM);
-      assert.equal(rollbackUpdate({ ...base, type: 'evil' }, sig, { publicKeyPem: PUBLIC_PEM, statePath }).reason, 'not-a-rollback-grant');
-      assert.equal(rollbackUpdate({ ...base, targetVersion: '1' }, sig, { publicKeyPem: PUBLIC_PEM, statePath }).reason, 'not-a-rollback-grant');
-      assert.equal(rollbackUpdate(base, 'AAAA', { publicKeyPem: PUBLIC_PEM, statePath }).reason, 'bad-grant-signature');
-      assert.equal(rollbackUpdate(base, sig, { publicKeyPem: '', statePath }).reason, 'no-verification-key');
+      const base = grantV2({ targetVersion: 1, fromVersion: 2, generation: 0, reason: 'r' });
+      const sig = signRollbackGrantV2(base, PRIVATE);
+      assert.equal(rollbackUpdate({ ...base, type: 'evil' }, sig, { publicKeys: PUBLIC_KEYS, statePath }).reason, 'not-a-rollback-grant');
+      assert.equal(rollbackUpdate({ ...base, targetVersion: '1' }, sig, { publicKeys: PUBLIC_KEYS, statePath }).reason, 'not-a-rollback-grant');
+      assert.equal(
+        rollbackUpdate(base, { ...sig, ed25519: 'AAAA' }, { publicKeys: PUBLIC_KEYS, statePath }).reason,
+        'bad-grant-signature',
+      );
+      assert.equal(rollbackUpdate(base, sig, { statePath }).reason, 'missing-public-key');
 
       const forward = { ...base, targetVersion: 2 };
       assert.equal(
-        rollbackUpdate(forward, signRollbackGrant(forward, PRIVATE_PEM), { publicKeyPem: PUBLIC_PEM, statePath }).reason,
+        rollbackUpdate(forward, signRollbackGrantV2(forward, PRIVATE), { publicKeys: PUBLIC_KEYS, statePath }).reason,
         'grant-mismatch',
         'rollback must go backward — a properly signed but forward grant still refuses',
       );
       const wrongFrom = { ...base, fromVersion: 1 };
       assert.equal(
-        rollbackUpdate(wrongFrom, signRollbackGrant(wrongFrom, PRIVATE_PEM), { publicKeyPem: PUBLIC_PEM, statePath }).reason,
+        rollbackUpdate(wrongFrom, signRollbackGrantV2(wrongFrom, PRIVATE), { publicKeys: PUBLIC_KEYS, statePath }).reason,
         'grant-mismatch',
         'from-version must be the current one',
       );
@@ -501,26 +695,22 @@ describe('Structural invariants (the new trust boundary)', () => {
     const { statePath } = statePathIn();
     try {
       const { descriptor } = descriptorFor(dir, { releaseVersion: 1 });
-      const sig = signUpdate(descriptor, PRIVATE_PEM);
-      applyUpdate(descriptor, sig, { publicKeyPem: PUBLIC_PEM, repoRoot: dir, statePath });
+      const sig = signUpdateV2(descriptor, PRIVATE);
+      applyUpdate(descriptor, sig, { publicKeys: PUBLIC_KEYS, repoRoot: dir, statePath });
 
       const stateOnDisk = readFileSync(statePath, 'utf8');
-      const grant: RollbackGrant = {
-        type: 'asl-rollback-grant', version: 1,
-        targetVersion: 1, fromVersion: 1, generation: 0,
-        reason: 'x', issuedAt: '2026-10-01T00:00:00.000Z', issuedBy: 'h12-test',
-      };
-      const grantSig = signRollbackGrant(grant, PRIVATE_PEM);
+      const grant = grantV2({ targetVersion: 1, fromVersion: 1, generation: 0, reason: 'x' });
+      const grantSig = signRollbackGrantV2(grant, PRIVATE);
       for (const [label, blob] of [
         ['state', stateOnDisk],
         ['descriptor', JSON.stringify(descriptor)],
         ['grant', JSON.stringify(grant)],
-        ['descriptor-sig', sig],
-        ['grant-sig', grantSig],
+        ['descriptor-sig', JSON.stringify(sig)],
+        ['grant-sig', JSON.stringify(grantSig)],
       ] as const) {
         assert.ok(!blob.includes('PRIVATE KEY'), `${label} must not carry private key material`);
         assert.ok(!blob.includes('BEGIN '), `${label} must not carry PEM headers`);
-        assert.ok(!blob.includes(PRIVATE_PEM.slice(40, 120)), `${label} must not carry the private key body`);
+        assert.ok(!blob.includes(ED_PRIVATE_PEM.slice(40, 120)), `${label} must not carry the private key body`);
       }
 
       const state = loadState(statePath);
@@ -531,7 +721,7 @@ describe('Structural invariants (the new trust boundary)', () => {
       );
 
       const refusals = [
-        verifyDescriptor({ type: 'x' }, 'sig', ''),
+        verifyDescriptor({ type: 'x' }, 'sig', {}),
         verifyUpdate({ type: 'x' }, 'sig', { publicKeyPem: 'bad', repoRoot: dir }),
         rollbackUpdate({ type: 'x' }, 'sig', { publicKeyPem: 'bad', statePath }),
       ];

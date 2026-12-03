@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createPublicKey, generateKeyPairSync } from 'node:crypto';
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { runAttackCorpus } from './attacks.ts';
 import { hasSecretInArgv } from './argv-guard.ts';
 import {
@@ -72,10 +72,8 @@ import {
   releaseGate,
   runSupplyChainGate,
   sbomDigest,
-  signManifest,
   signManifestV2,
   verifyManifest,
-  type BuildManifest,
   type BuildManifestV2,
 } from './supply-chain.ts';
 import {
@@ -83,12 +81,12 @@ import {
   loadState,
   promoteUpdate,
   rollbackUpdate,
-  signRollbackGrant,
-  signUpdate,
+  signRollbackGrantV2,
+  signUpdateV2,
   verifyDescriptor,
   verifyUpdate,
-  type RollbackGrant,
-  type UpdateDescriptor,
+  type RollbackGrantV2,
+  type UpdateDescriptorV2,
 } from './updates.ts';
 import { InMemoryRevocationChannel, verifyIncidentBundle, type IncidentBundle } from './incident.ts';
 import { ClockGuard } from './health.ts';
@@ -734,11 +732,20 @@ async function demo(): Promise<void> {
   heading('21. H12: signed update channel — anti-rollback + canary halt');
   const demoDir = mkdtempSync(join(tmpdir(), 'asl-h12-'));
   try {
-    const demoKeys = generateSigningKeyPair();
+    const demoEd = generateSigningKeyPair('ed25519');
+    const demoMl = generateSigningKeyPair('ml-dsa-87');
+    const demoPrivate: SignaturePrivateKeys = {
+      ed25519: createPrivateKey(demoEd.privateKeyPem),
+      'ml-dsa-87': createPrivateKey(demoMl.privateKeyPem),
+    };
+    const demoPublic: SignaturePublicKeys = {
+      ed25519: createPublicKey(demoEd.publicKeyPem),
+      'ml-dsa-87': createPublicKey(demoMl.publicKeyPem),
+    };
     const demoSbom = computeSbom(ROOT);
-    const demoManifest: BuildManifest = {
+    const demoManifest: BuildManifestV2 = {
       type: 'asl-build-manifest',
-      version: 1,
+      version: 2,
       gitHead: gitHead(ROOT),
       source: { treeDigest: computeTreeDigest(ROOT) },
       dependencies: {
@@ -748,19 +755,22 @@ async function demo(): Promise<void> {
       gate: { typecheck: true, tests: true, supplyChain: true },
       issuedAt: new Date().toISOString(),
       issuedBy: 'demo-ephemeral-key',
+      signatureSuite: ['ed25519', 'ml-dsa-87'],
     };
-    const demoDescriptor: UpdateDescriptor = {
+    const demoManifestSignatures = signManifestV2(demoManifest, demoPrivate);
+    const demoDescriptor: UpdateDescriptorV2 = {
       type: 'asl-update',
-      version: 1,
+      version: 2,
       releaseVersion: 1,
       channel: 'demo',
       stages: [10, 100],
       manifest: demoManifest,
-      manifestSignature: signManifest(demoManifest, demoKeys.privateKeyPem),
+      manifestSignatures: demoManifestSignatures,
       issuedAt: new Date().toISOString(),
       issuedBy: 'demo-ephemeral-key',
+      signatureSuite: ['ed25519', 'ml-dsa-87'],
     };
-    const demoSig = signUpdate(demoDescriptor, demoKeys.privateKeyPem);
+    const demoSig = signUpdateV2(demoDescriptor, demoPrivate);
     const demoState = join(demoDir, 'update-state.json');
     let demoFailed = false;
     const demoStep = (label: string, pass: boolean, detail: string): void => {
@@ -768,17 +778,17 @@ async function demo(): Promise<void> {
       line(label, pass ? 'PASS' : 'FAIL', detail);
     };
 
-    const chain = verifyUpdate(demoDescriptor, demoSig, { publicKeyPem: demoKeys.publicKeyPem, repoRoot: ROOT });
-    demoStep('descriptor + manifest chain', chain.valid, chain.valid ? 'signature over live tree verified' : `${chain.reason ?? ''} ${chain.detail ?? ''}`);
+    const chain = verifyUpdate(demoDescriptor, demoSig, { publicKeys: demoPublic, repoRoot: ROOT });
+    demoStep('descriptor + manifest chain', chain.valid, chain.valid ? `suite over live tree verified (${chain.signatureAlgorithms.join('+')})` : `${chain.reason ?? ''} ${chain.detail ?? ''}`);
 
-    const tampered = verifyDescriptor({ ...demoDescriptor, channel: 'attacker' }, demoSig, demoKeys.publicKeyPem);
+    const tampered = verifyDescriptor({ ...demoDescriptor, channel: 'attacker' }, demoSig, { publicKeys: demoPublic });
     demoStep('tampered descriptor refused', !tampered.valid, tampered.valid ? 'accepted — BUG' : `refused: ${tampered.reason}`);
 
-    const applied = applyUpdate(demoDescriptor, demoSig, { publicKeyPem: demoKeys.publicKeyPem, repoRoot: ROOT, statePath: demoState });
-    demoStep('apply v1 lands canary', applied.ok && applied.state?.rollout.status === 'canary', applied.ok ? `stage 0/${(applied.state?.rollout.stages.length ?? 1) - 1}, mark=v${applied.state?.highWaterMark}` : `refused: ${applied.reason ?? ''}`);
+    const applied = applyUpdate(demoDescriptor, demoSig, { publicKeys: demoPublic, repoRoot: ROOT, statePath: demoState });
+    demoStep('apply v2 lands canary', applied.ok && applied.state?.rollout.status === 'canary', applied.ok ? `stage 0/${(applied.state?.rollout.stages.length ?? 1) - 1}, mark=v${applied.state?.highWaterMark}` : `refused: ${applied.reason ?? ''}`);
 
-    const replay = applyUpdate(demoDescriptor, demoSig, { publicKeyPem: demoKeys.publicKeyPem, repoRoot: ROOT, statePath: demoState });
-    demoStep('replay apply v1 refused', !replay.ok && replay.reason === 'rollback-blocked', replay.ok ? 'accepted — BUG' : `refused: ${replay.reason ?? ''} (mark holds)`);
+    const replay = applyUpdate(demoDescriptor, demoSig, { publicKeys: demoPublic, repoRoot: ROOT, statePath: demoState });
+    demoStep('replay apply v2 refused', !replay.ok && replay.reason === 'rollback-blocked', replay.ok ? 'accepted — BUG' : `refused: ${replay.reason ?? ''} (mark holds)`);
 
     const halt = promoteUpdate({ statePath: demoState, healthOk: false });
     demoStep('canary health FAIL -> halt', !halt.ok && halt.state?.rollout.status === 'halted', halt.state?.rollout.haltReason ?? '');
@@ -1597,18 +1607,63 @@ async function updateCommand(): Promise<void> {
   const artifactsDir = join(ROOT, 'artifacts');
   const statePath = join(artifactsDir, 'update-state.json');
 
-  const readIssued = (descPath: string, sigPath: string, kind: 'descriptor' | 'grant'): { descriptor: unknown; signature: string } | null => {
-    if (!existsSync(descPath) || !existsSync(sigPath)) {
+  const envPublicKeys = (): SignaturePublicKeys => {
+    const keys: SignaturePublicKeys = {};
+    if (process.env.BUILD_SIGNING_PUBLIC_PEM !== undefined) {
+      keys.ed25519 = createPublicKey(process.env.BUILD_SIGNING_PUBLIC_PEM);
+    }
+    if (process.env.BUILD_SIGNING_MLDSA_PUBLIC_PEM !== undefined) {
+      keys['ml-dsa-87'] = createPublicKey(process.env.BUILD_SIGNING_MLDSA_PUBLIC_PEM);
+    }
+    return keys;
+  };
+
+  const readIssued = (
+    descPath: string,
+    sigPathArg: string | undefined,
+    kind: 'descriptor' | 'grant',
+  ): { descriptor: unknown; signature: SignatureMap | string; version: 1 | 2 } | null => {
+    if (!existsSync(descPath)) {
       console.error(`  ${kind} not issued (${descPath}) — refusing (fail closed).`);
       if (kind === 'descriptor') console.error('  Issue one at release: node src/cli.ts update sign <releaseVersion> [channel] [stages-csv]');
       else console.error('  Issue one in an incident: node src/cli.ts update grant <targetVersion> <reason...>');
       process.exitCode = 1;
       return null;
     }
+    let descriptor: unknown;
     try {
-      return { descriptor: JSON.parse(readFileSync(descPath, 'utf8')), signature: readFileSync(sigPath, 'utf8').trim() };
+      descriptor = JSON.parse(readFileSync(descPath, 'utf8'));
     } catch (err) {
       console.error(`  ${kind} unreadable: ${(err as Error).message} — refusing (fail closed).`);
+      process.exitCode = 1;
+      return null;
+    }
+    const version = (descriptor as { version?: unknown } | null)?.version;
+    if (version !== 1 && version !== 2) {
+      console.error(`  ${kind} has unsupported version ${String(version)} — refusing (fail closed).`);
+      process.exitCode = 1;
+      return null;
+    }
+    const sigPath = sigPathArg ?? `${descPath.replace(/\.json$/, '')}.sig${version === 2 ? '.json' : ''}`;
+    if (!existsSync(sigPath)) {
+      console.error(`  sidecar ${sigPath} is not issued for a v${version} ${kind} — refusing (no fallback).`);
+      process.exitCode = 1;
+      return null;
+    }
+    try {
+      const raw = readFileSync(sigPath, 'utf8');
+      if (version === 2) {
+        const parsed = JSON.parse(raw) as { signatures?: unknown };
+        if (typeof parsed.signatures !== 'object' || parsed.signatures === null) {
+          console.error(`  ${sigPath} has no signatures object — refusing (no fallback to .sig).`);
+          process.exitCode = 1;
+          return null;
+        }
+        return { descriptor, signature: parsed.signatures as SignatureMap, version };
+      }
+      return { descriptor, signature: raw.trim(), version };
+    } catch (err) {
+      console.error(`  ${kind} sidecar unreadable: ${(err as Error).message} — refusing (fail closed).`);
       process.exitCode = 1;
       return null;
     }
@@ -1640,79 +1695,106 @@ async function updateCommand(): Promise<void> {
         return;
       }
     }
-    const privateKey = process.env.BUILD_SIGNING_PRIVATE_PEM;
-    if (privateKey === undefined) {
-      console.error('  BUILD_SIGNING_PRIVATE_PEM is not set — refusing to sign (fail closed).');
+    const suite = signatureSuiteFromEnv();
+    const buildKeys = buildSigningKeys();
+    const missing = suite.filter((algorithm) => buildKeys.private[algorithm] === undefined);
+    if (missing.length > 0) {
+      const names = missing
+        .map((algorithm) => algorithm === 'ed25519' ? 'BUILD_SIGNING_PRIVATE_PEM' : 'BUILD_SIGNING_MLDSA_PRIVATE_PEM')
+        .join(', ');
+      console.error(`  ${names} is not set — refusing to sign a v2 descriptor with suite ${suite.join('+')} (fail closed).`);
       console.error('  Dev keys: npm run build:keygen (see DEPLOYMENT.md for the release key ceremony).');
       process.exitCode = 1;
       return;
     }
     const manifestPath = join(artifactsDir, 'build-manifest.json');
-    const manifestSigPath = join(artifactsDir, 'build-manifest.sig');
+    const manifestSigPath = join(artifactsDir, 'build-manifest.sig.json');
     if (!existsSync(manifestPath) || !existsSync(manifestSigPath)) {
-      console.error('  build manifest not issued — run npm run build:sign first (the update carries the H10 manifest).');
+      console.error('  v2 build manifest not issued — run npm run build:sign first (the update carries the H10 manifest).');
       process.exitCode = 1;
       return;
     }
     const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    const manifestSignature = readFileSync(manifestSigPath, 'utf8').trim();
+    if ((manifest as { version?: unknown } | null)?.version !== 2) {
+      console.error('  the issued build manifest is v1 (legacy); re-run npm run build:sign to issue a v2 manifest before update sign.');
+      process.exitCode = 1;
+      return;
+    }
+    let manifestSignatures: SignatureMap;
+    try {
+      manifestSignatures = (JSON.parse(readFileSync(manifestSigPath, 'utf8')) as { signatures: SignatureMap }).signatures;
+    } catch (err) {
+      console.error(`  build manifest sidecar unreadable: ${(err as Error).message} — refusing (no fallback).`);
+      process.exitCode = 1;
+      return;
+    }
     // Refuse to wrap a manifest that does not match the live tree at sign time.
-    const publicPem = createPublicKey(privateKey).export({ type: 'spki', format: 'pem' });
-    const pubPemStr = typeof publicPem === 'string' ? publicPem : publicPem.toString('utf8');
-    const manifestCheck = verifyManifest(manifest, manifestSignature, { repoRoot: ROOT, publicKeyPem: pubPemStr, allowLegacy: true });
+    const manifestCheck = verifyManifest(manifest, manifestSignatures, {
+      repoRoot: ROOT,
+      publicKeys: buildKeys.public,
+    });
     if (!manifestCheck.valid) {
       console.error(`  build manifest refused (${manifestCheck.reason}) — re-run npm run build:sign before issuing an update.`);
       process.exitCode = 1;
       return;
     }
-    const descriptor: UpdateDescriptor = {
+    const descriptor: UpdateDescriptorV2 = {
       type: 'asl-update',
-      version: 1,
+      version: 2,
       releaseVersion,
       channel,
       stages,
-      manifest: manifest as UpdateDescriptor['manifest'],
-      manifestSignature,
+      manifest: manifest as UpdateDescriptorV2['manifest'],
+      manifestSignatures,
       issuedAt: new Date().toISOString(),
       issuedBy: process.env.BUILD_SIGNING_IDENTITY ?? 'unidentified-operator',
+      signatureSuite: suite,
     };
-    let signature: string;
+    let signature: SignatureMap;
     try {
-      signature = signUpdate(descriptor, privateKey);
+      signature = signUpdateV2(descriptor, buildKeys.private);
     } catch (err) {
       console.error(`  signing refused: ${(err as Error).message} — fail closed.`);
       process.exitCode = 1;
       return;
     }
     writeFileSync(join(artifactsDir, 'update.json'), `${JSON.stringify(descriptor, null, 2)}\n`);
-    writeFileSync(join(artifactsDir, 'update.sig'), `${signature}\n`);
-    line('update descriptor signed', 'SIGNED', `v${releaseVersion} channel=${channel} stages=${stages.join(',')}`);
+    writeFileSync(join(artifactsDir, 'update.sig.json'), `${JSON.stringify({ signatures: signature }, null, 2)}\n`);
+    line('update descriptor signed', 'SIGNED', `v${releaseVersion} suite=${suite.join('+')} channel=${channel} stages=${stages.join(',')}`);
     console.log('  verify before start: npm run update:verify');
     return;
   }
 
   if (sub === 'verify' || sub === 'apply') {
-    const descPath = process.argv[4] ?? join(artifactsDir, 'update.json');
-    const sigPath = process.argv[5] ?? `${descPath.replace(/\.json$/, '')}.sig`;
-    const publicPem = process.env.BUILD_SIGNING_PUBLIC_PEM;
-    if (publicPem === undefined) {
+    const args = process.argv.slice(4).filter((arg) => arg !== '--allow-legacy');
+    const allowLegacy = process.argv.includes('--allow-legacy');
+    const descPath = args[0] ?? join(artifactsDir, 'update.json');
+    const sigPathArg = args[1];
+    const publicKeys = envPublicKeys();
+    const issued = readIssued(descPath, sigPathArg, 'descriptor');
+    if (issued === null) return;
+    if (issued.version === 2 && (publicKeys.ed25519 === undefined || publicKeys['ml-dsa-87'] === undefined)) {
+      console.error('  BUILD_SIGNING_PUBLIC_PEM and BUILD_SIGNING_MLDSA_PUBLIC_PEM are both required for a v2 descriptor — refusing (fail closed).');
+      process.exitCode = 1;
+      return;
+    }
+    if (issued.version === 1 && publicKeys.ed25519 === undefined) {
       console.error('  BUILD_SIGNING_PUBLIC_PEM is not set — refusing to verify (fail closed).');
       process.exitCode = 1;
       return;
     }
-    const issued = readIssued(descPath, sigPath, 'descriptor');
-    if (issued === null) return;
     if (sub === 'verify') {
-      const result = verifyUpdate(issued.descriptor, issued.signature, { publicKeyPem: publicPem, repoRoot: ROOT });
+      const result = verifyUpdate(issued.descriptor, issued.signature, { publicKeys, allowLegacy, repoRoot: ROOT });
       if (result.valid) {
-        console.log('  update descriptor VERIFIED (signature + manifest + live tree)');
+        const klass = result.legacy ? 'LEGACY Ed25519-only' : `suite ${result.signatureAlgorithms.join('+')}, post-quantum: ${result.postQuantum ? 'yes' : 'no'}`;
+        console.log(`  update descriptor VERIFIED (${klass}; signature + manifest + live tree)`);
         return;
       }
       console.error(`  update REFUSED: ${result.reason}${result.detail ? ` (${result.detail})` : ''} — this descriptor does not match the signed release state.`);
       process.exitCode = 1;
       return;
     }
-    const result = applyUpdate(issued.descriptor, issued.signature, { publicKeyPem: publicPem, repoRoot: ROOT, statePath });
+    const result = applyUpdate(issued.descriptor, issued.signature, { publicKeys, allowLegacy, repoRoot: ROOT, statePath });
     if (result.ok && result.state !== undefined) {
       line('update applied', 'APPLIED', `v${result.state.current?.releaseVersion} mark=${result.state.highWaterMark} rollout=${result.state.rollout.status}`);
       console.log('  canary stage reached — promote with health: node src/cli.ts update promote ok|fail');
@@ -1769,9 +1851,14 @@ async function updateCommand(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const privateKey = process.env.BUILD_SIGNING_PRIVATE_PEM;
-    if (privateKey === undefined) {
-      console.error('  BUILD_SIGNING_PRIVATE_PEM is not set — refusing to sign a rollback grant (fail closed).');
+    const suite = signatureSuiteFromEnv();
+    const buildKeys = buildSigningKeys();
+    const missing = suite.filter((algorithm) => buildKeys.private[algorithm] === undefined);
+    if (missing.length > 0) {
+      const names = missing
+        .map((algorithm) => algorithm === 'ed25519' ? 'BUILD_SIGNING_PRIVATE_PEM' : 'BUILD_SIGNING_MLDSA_PRIVATE_PEM')
+        .join(', ');
+      console.error(`  ${names} is not set — refusing to sign a v2 rollback grant with suite ${suite.join('+')} (fail closed).`);
       process.exitCode = 1;
       return;
     }
@@ -1796,42 +1883,50 @@ async function updateCommand(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const grant: RollbackGrant = {
+    const grant: RollbackGrantV2 = {
       type: 'asl-rollback-grant',
-      version: 1,
+      version: 2,
       targetVersion,
       fromVersion: current,
       generation,
       reason,
       issuedAt: new Date().toISOString(),
       issuedBy: process.env.BUILD_SIGNING_IDENTITY ?? 'unidentified-operator',
+      signatureSuite: suite,
     };
-    let signature: string;
+    let signature: SignatureMap;
     try {
-      signature = signRollbackGrant(grant, privateKey);
+      signature = signRollbackGrantV2(grant, buildKeys.private);
     } catch (err) {
       console.error(`  signing refused: ${(err as Error).message} — fail closed.`);
       process.exitCode = 1;
       return;
     }
     writeFileSync(join(artifactsDir, 'rollback-grant.json'), `${JSON.stringify(grant, null, 2)}\n`);
-    writeFileSync(join(artifactsDir, 'rollback-grant.sig'), `${signature}\n`);
-    line('rollback grant signed', 'SIGNED', `v${current} -> v${targetVersion} (generation ${generation}, single-use, mark preserved) — reason: ${reason}`);
+    writeFileSync(join(artifactsDir, 'rollback-grant.sig.json'), `${JSON.stringify({ signatures: signature }, null, 2)}\n`);
+    line('rollback grant signed', 'SIGNED', `v${current} -> v${targetVersion} suite=${suite.join('+')} (generation ${generation}, single-use, mark preserved) — reason: ${reason}`);
     return;
   }
 
   if (sub === 'rollback') {
-    const grantPath = process.argv[4] ?? join(artifactsDir, 'rollback-grant.json');
-    const sigPath = process.argv[5] ?? `${grantPath.replace(/\.json$/, '')}.sig`;
-    const publicPem = process.env.BUILD_SIGNING_PUBLIC_PEM;
-    if (publicPem === undefined) {
+    const args = process.argv.slice(4).filter((arg) => arg !== '--allow-legacy');
+    const allowLegacy = process.argv.includes('--allow-legacy');
+    const grantPath = args[0] ?? join(artifactsDir, 'rollback-grant.json');
+    const sigPathArg = args[1];
+    const publicKeys = envPublicKeys();
+    const issued = readIssued(grantPath, sigPathArg, 'grant');
+    if (issued === null) return;
+    if (issued.version === 2 && (publicKeys.ed25519 === undefined || publicKeys['ml-dsa-87'] === undefined)) {
+      console.error('  BUILD_SIGNING_PUBLIC_PEM and BUILD_SIGNING_MLDSA_PUBLIC_PEM are both required for a v2 grant — refusing (fail closed).');
+      process.exitCode = 1;
+      return;
+    }
+    if (issued.version === 1 && publicKeys.ed25519 === undefined) {
       console.error('  BUILD_SIGNING_PUBLIC_PEM is not set — refusing to verify a rollback grant (fail closed).');
       process.exitCode = 1;
       return;
     }
-    const issued = readIssued(grantPath, sigPath, 'grant');
-    if (issued === null) return;
-    const result = rollbackUpdate(issued.descriptor, issued.signature, { publicKeyPem: publicPem, statePath });
+    const result = rollbackUpdate(issued.descriptor, issued.signature, { publicKeys, allowLegacy, statePath });
     if (result.ok && result.state !== undefined) {
       line('rollback applied', 'OK', `current=v${result.state.current?.releaseVersion} mark=v${result.state.highWaterMark} (unchanged)`);
       return;

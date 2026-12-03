@@ -5,7 +5,7 @@ Repo: `C:\Users\kcpat\projects\ai-security-layer`
 Base: `main` at `a561619`; tag `v0.2.0` at `da4fead`
 Commits: `830fac4` (implementation), `d71704a` (merge), `c385768` (review
 hardening), `c66e626` (merge)
-State: `main`, 4 commits ahead of `github/main`, not pushed, no release cut.
+State: `main`, ahead of `github/main`, not pushed, no release cut.
 
 ## Goal
 

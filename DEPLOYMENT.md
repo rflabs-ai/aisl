@@ -131,14 +131,17 @@ witnesses that make a host-level rewrite detectable.
   configuration, the sink counters are on the sink object for embedders).
 - **Checkpoints (manual, offline):**
   `node src/cli.ts evidence checkpoint [outPath] [previousCheckpointPath]`
-  signs the current head with the event-signing key and writes
+  signs the current head with the event key set (v2: Ed25519 + ML-DSA-87) and
+  writes
   `asl-anchor-checkpoint` JSON. **Move it off the host** (password manager,
   WORM share, customer archive) and keep the chain: pass the previous
-  checkpoint for the next one — chaining refuses a broken link and a same-seq
+  checkpoint for the next one - chaining refuses a broken link and a same-seq
   fork. A checkpoint catches a truncated chain, a rewritten event at the
   bound seq (even a fully re-signed rewrite), and a forged signature. This is
   the "append-only store the runtime cannot rewrite" in file form; no service
-  required.
+  required. **Interval:** take one at most every 1,000 events or every 24
+  hours, whichever comes first, so the off-host witness keeps pace with the
+  chain. A v1 checkpoint is legacy and verifies only with `--allow-legacy`.
 - **Verification:**
   `node src/cli.ts evidence verify <bundlePath> [anchorPath] [checkpointPath]`
   reports per-source binding/coverage, a `fork` when two sources disagree at
@@ -157,11 +160,19 @@ witnesses that make a host-level rewrite detectable.
   triggers, Postgres privileges) — so the hold ledger is the contract any
   future prune/archive tool must consult; do not build one that does not.
 - **Shared-chain precondition (checkpoint/hold/release):** on a Postgres chain
-  these commands refuse fail-closed unless the operator process can verify the
-  chain under its own event public key — set `EVENT_SIGNING_PRIVATE_KEY_PEM` +
-  `EVENT_SIGNING_PUBLIC_KEY_PEM` on the signing node and here (same
-  precondition as `incident preserve`; without them the process generates an
-  ephemeral key and the refusal names the env vars).
+  these commands refuse fail-closed unless the operator process holds the full
+  event key set for the write suite - `EVENT_SIGNING_PRIVATE_KEY_PEM` +
+  `EVENT_SIGNING_PUBLIC_KEY_PEM` + `EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM` +
+  `EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM` - on the signing node and here (same
+  precondition as `incident preserve`; without them the refusal names the env
+  vars). `npm run keygen:event` writes the four PEMs to `.event-keys/`.
+  **Migration:** an existing Ed25519-only deployment mints the ML-DSA pair
+  before starting a server; the default write suite is both, so a missing
+  ML-DSA private key refuses the write rather than minting an unverifiable
+  anchor. **Downgrade:** `AISL_SIGNATURE_SUITE=ed25519` works only with
+  `AISL_REQUIRED_SIGNATURES=ed25519`; the CLI/server refuses to start when the
+  write suite does not satisfy the required suite. This is a documented
+  downgrade, never the default.
 - **Postgres note:** `DATABASE_URL` mode anchors the live chain; the default
   in-process world is empty and the commands print that caveat. The anchor
   file and checkpoints are NOT part of `pg_dump` — back them up separately.
@@ -335,28 +346,39 @@ release flow is gate → sign → verify-before-start:
    gate (hooks are untracked — copy `.git/hooks/pre-commit` on a fresh clone;
    wire `npm run supply-chain` into CI when a pipeline exists). CI installs
    with `npm ci` — never `npm install` (drift prevention).
-2. **Sign (release only):** `npm run build:sign` — runs the full release gate
-   (typecheck + tests + supply-chain), then Ed25519-signs the canonical
-   manifest binding `treeDigest` (git blob SHAs over tracked files,
-   `artifacts/*` and `benchmarks/results.json` excluded — outputs, not
+2. **Sign (release only):** `npm run build:sign` - runs the full release gate
+   (typecheck + tests + supply-chain), then signs the canonical
+   v2 manifest with every algorithm in its suite (default Ed25519 + ML-DSA-87),
+   binding `treeDigest` (git blob SHAs over tracked files,
+   `artifacts/*` and `benchmarks/results.json` excluded: outputs, not
    inputs), `sbomDigest`, `gitHead`, and the gate result; writes
-   `artifacts/build-manifest.json` + `.sig`. Requires
-   `BUILD_SIGNING_PRIVATE_PEM`; refuses to sign on any gate failure.
-3. **Verify (before every start):** `npm run build:verify` — recomputes both
+   `artifacts/build-manifest.json` + `artifacts/build-manifest.sig.json`.
+   Requires one private key per suite entry
+   (`BUILD_SIGNING_PRIVATE_PEM` + `BUILD_SIGNING_MLDSA_PRIVATE_PEM` by default);
+   refuses to sign on any gate failure.
+3. **Verify (before every start):** `npm run build:verify` - recomputes both
    digests from the live tree and the lockfile, demands the recorded gate
-   fields are true, and verifies the Ed25519 signature with
-   `BUILD_SIGNING_PUBLIC_PEM`. Fail-closed with distinct reasons:
+   fields are true, and verifies every suite entry with
+   `BUILD_SIGNING_PUBLIC_PEM` + `BUILD_SIGNING_MLDSA_PUBLIC_PEM`. A v2 manifest
+   requires `build-manifest.sig.json`; a v1 manifest requires the legacy `.sig`
+   and `--allow-legacy` (no silent fallback). Fail-closed with distinct reasons:
    `bad-signature` / `stale-source` / `stale-dependencies` /
-   `gate-not-passed` / `not-a-build-manifest`. A start script in a controlled
+   `gate-not-passed` / `missing-signature` / `missing-public-key` /
+   `signature-suite-mismatch` / `legacy-refused` / `not-a-build-manifest`.
+   A start script in a controlled
    deployment runs this before boot; refusal is a stop condition, not a
    warning.
 4. **Key custody:** dev keys via `npm run build:keygen` into gitignored
-   `.build-keys/`. The production release key lives OUTSIDE the repo (CI
+   `.build-keys/` (four files: Ed25519 private/public and ML-DSA-87
+   private/public). The production release key set lives OUTSIDE the repo (CI
    secret or HSM per the hardware tier; ceremony documented in the operator's
-   key-management procedure — ADR-008 is the rotation/migration path). Env
-   vars: `BUILD_SIGNING_PRIVATE_PEM` (sign), `BUILD_SIGNING_PUBLIC_PEM`
+   key-management procedure; ADR-008 is the rotation/migration path). Env
+   vars: `BUILD_SIGNING_PRIVATE_PEM` + `BUILD_SIGNING_MLDSA_PRIVATE_PEM` (sign),
+   `BUILD_SIGNING_PUBLIC_PEM` + `BUILD_SIGNING_MLDSA_PUBLIC_PEM`
    (verify), `BUILD_SIGNING_IDENTITY` (recorded in the manifest as `issuedBy`).
-   Key material is never printed.
+   Key material is never printed. **Rotation limitation:** there are no key IDs
+   in 0.2.0; rotation is a flag day - re-sign or re-export artifacts under the
+   new key set.
 
    **Ceremony record (2026-09-29, dev key):** first keypair generated via
    `npm run build:keygen`; public-key fingerprint
@@ -423,17 +445,21 @@ the descriptor carries the signed build manifest, and the target machine's
 high-water mark decides freshness. Release-side and instance-side steps:
 
 1. **Issue (release machine, after `npm run build:sign`):**
-   `node src/cli.ts update sign <releaseVersion> <channel> [stages]` —
-   e.g. `update sign 3 stable 10,50,100`. Refuses without an issued build
-   manifest, refuses if the manifest does not match the live tree at sign
+   `node src/cli.ts update sign <releaseVersion> <channel> [stages]` -
+   e.g. `update sign 3 stable 10,50,100`. Refuses without an issued v2 build
+   manifest + `build-manifest.sig.json`, refuses if the manifest does not
+   match the live tree at sign
    time, refuses malformed stages (ascending, ending in 100). Writes
-   `artifacts/update.json` + `.sig`. `releaseVersion` is a monotonic integer
-   per instance — never reuse a number.
+   `artifacts/update.json` + `update.sig.json` (v2 descriptor, suite in the
+   signed body). `releaseVersion` is a monotonic integer
+   per instance - never reuse a number.
 2. **Transport:** out of band (this repo verifies updates; it does not host
-   them). Move `update.json` + `update.sig` to the target the same way the
+   them). Move `update.json` + `update.sig.json` to the target the same way the
    build manifest travels.
-3. **Verify (target, before start):** `npm run update:verify` — the full
-   chain against the live tree with `BUILD_SIGNING_PUBLIC_PEM`. Refusal is a
+3. **Verify (target, before start):** `npm run update:verify` - the full
+   chain against the live tree with `BUILD_SIGNING_PUBLIC_PEM` +
+   `BUILD_SIGNING_MLDSA_PUBLIC_PEM`. A v1 descriptor + `.sig` verifies only
+   with `--allow-legacy`. Refusal is a
    stop condition, never a warning.
 4. **Apply (target):** `node src/cli.ts update apply` — verification again
    plus the high-water mark. Success lands the rollout at **canary** and
@@ -463,8 +489,9 @@ high-water mark decides freshness. Release-side and instance-side steps:
    process does not share with an untrusted writer, and back it up with the
    instance.
 
-Key material: same `BUILD_SIGNING_*` env vars as build-and-release (one
-release key). Residuals: caller-supplied health signal, no descriptor
+Key material: the same `BUILD_SIGNING_*` env var set as build-and-release
+(Ed25519 + ML-DSA-87 by default; `update grant` reads private keys only,
+`update verify/apply/rollback` read public keys only). Residuals: caller-supplied health signal, no descriptor
 transparency log (H11/Stage-3), signed-but-malicious release (Claim 34).
 
 ### Incident response (H13, ADR-026)
@@ -509,11 +536,14 @@ process, and the CLI says so.
    Archive the artifact; it verifies offline with `verifyIncidentBundle` +
    the event public key (and against the anchor when the window reaches the
    head). `*` is the global-incident view (`engage global` evidence).
-   **Precondition:** the operator process must share the event-signing key
-   with the signing node — set `EVENT_SIGNING_PRIVATE_KEY_PEM` +
-   `EVENT_SIGNING_PUBLIC_KEY_PEM` on both. Without them each process signs
-   with an ephemeral key and preserve refuses fail-closed with a
-   `signature mismatch` (and now says so in the error).
+   **Precondition:** the operator process must share the event key set
+   with the signing node - set `EVENT_SIGNING_PRIVATE_KEY_PEM` +
+   `EVENT_SIGNING_PUBLIC_KEY_PEM` + `EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM` +
+   `EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM` on both. Without them each process
+   signs with an ephemeral key and preserve refuses fail-closed with a
+   `signature mismatch` (and says so in the error). The incident bundle itself
+   is the historical AuditExport shape (Ed25519-only): it is not a v2 bundle,
+   and external verification opts into `allowLegacy: true` explicitly.
 6. **Reconstruct:** `node src/cli.ts incident report <tenantId | *> <fromSeq>
    <toSeq>` — decision counts by deny reason, revocation/freeze counts,
    actors, time bounds; `*` for global-incident evidence.

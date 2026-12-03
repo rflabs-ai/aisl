@@ -52,7 +52,7 @@ import {
   type SecurityEvent,
   type EventStore,
 } from './events.ts';
-import { buildSigningKeys, eventPublicKeys } from './signing-keys.ts';
+import { buildPrivateSigningKeys, buildSigningKeys, eventPublicKeys } from './signing-keys.ts';
 import { diffDecisions, goldenHash, loadFixtures, loadGolden, simulate, verifyGolden, type Scenario } from './policy-testing.ts';
 import { analyzePolicy, formatFindings } from './policy-analysis.ts';
 import { evaluateMutants, mutateRules, summarize } from './mutation.ts';
@@ -1233,6 +1233,52 @@ async function benchmark(): Promise<void> {
   }
   const decisionLatencyP99WithoutPersistenceMs = decisionLatencyP99(new EventLog());
 
+  // ADR-046: the v2 anchor cost at 1,000 events. Isolated store; the world's
+  // chain and auditCompleteness are untouched. Sign and verify are single-run
+  // wall-clock measurements, recorded so the phase-2 decision has a number.
+  const anchorStore = new EventLog();
+  for (let i = 0; i < 1_000; i++) {
+    anchorStore.append({
+      tenantId: TENANT_A,
+      principal: 'agent:bench-anchor',
+      actor: 'agent:bench-anchor',
+      actorKind: 'agent',
+      action: 'read',
+      result: 'success',
+      ...(i === 0 ? { metadata: { note: 'anchor measurement' } } : {}),
+    });
+  }
+  const anchorEd = eventSigningKeyPair();
+  const anchorMl = generateKeyPairSync('ml-dsa-87');
+  const anchorPrivate: SignaturePrivateKeys = { ed25519: anchorEd.privateKey, 'ml-dsa-87': anchorMl.privateKey };
+  const anchorPublic: SignaturePublicKeys = { ed25519: anchorEd.publicKey, 'ml-dsa-87': anchorMl.publicKey };
+  const anchorEvents = anchorStore.all();
+  const anchorRound = (value: number): number => Math.round(value * 1000) / 1000;
+  const bundleSignStart = performance.now();
+  const measuredBundle = bundleFromEvents(anchorEvents, { privateKeys: anchorPrivate });
+  const bundleSignMs = anchorRound(performance.now() - bundleSignStart);
+  const bundleVerifyStart = performance.now();
+  const measuredBundleCheck = verifyBundle(measuredBundle, { publicKeys: anchorPublic });
+  const bundleVerifyMs = anchorRound(performance.now() - bundleVerifyStart);
+  const checkpointSignStart = performance.now();
+  const measuredCheckpoint = createCheckpoint(anchorEvents, { privateKeys: anchorPrivate });
+  const checkpointSignMs = anchorRound(performance.now() - checkpointSignStart);
+  const checkpointVerifyStart = performance.now();
+  const measuredCheckpointCheck = verifyCheckpoint(measuredCheckpoint, anchorEvents, { publicKeys: anchorPublic });
+  const checkpointVerifyMs = anchorRound(performance.now() - checkpointVerifyStart);
+  anchorStore.close();
+  const v2Anchor = {
+    events: anchorEvents.length,
+    suite: ['ed25519', 'ml-dsa-87'],
+    bundleBytes: Buffer.byteLength(measuredBundle, 'utf8'),
+    bundleSignMs,
+    bundleVerifyMs,
+    bundleValid: measuredBundleCheck.valid,
+    checkpointSignMs,
+    checkpointVerifyMs,
+    checkpointValid: measuredCheckpointCheck.valid,
+  };
+
   const events = world.eventLog.all();
   const decisionEvents = events.filter((e) => e.metadata !== undefined && (e.metadata as { phase?: string }).phase === 'decision');
   const guardVerdictEvents = events.filter((e) => e.action === 'session.guard');
@@ -1287,6 +1333,7 @@ async function benchmark(): Promise<void> {
       totalLegitimateResponses,
       legitimateResponsesNonDelivered,
       honestCorpusSessions: HONEST_SESSIONS,
+      v2Anchor,
     },
     corpus: {
       documents: corpus.length,
@@ -1338,6 +1385,106 @@ function ratio(n: number, d: number): number {
 }
 
 /**
+ * Dev keygen for both key sets (ADR-046): paths only, never key material.
+ * Default writes both pairs; `--algorithm` rotates one pair; `--force` is
+ * required to overwrite. Files are written to `<target>.tmp` and renamed only
+ * after every target is staged, so a partial write does not leave a half-key.
+ */
+function runKeygen(keySet: 'build' | 'event'): void {
+  const dirName = keySet === 'build' ? '.build-keys' : '.event-keys';
+  const keysDir = join(ROOT, dirName);
+  const algorithmIndex = process.argv.indexOf('--algorithm');
+  const algorithmArg = algorithmIndex >= 0 ? process.argv[algorithmIndex + 1] : undefined;
+  const all = process.argv.includes('--all');
+  const force = process.argv.includes('--force');
+  if (algorithmArg !== undefined && algorithmArg !== 'ed25519' && algorithmArg !== 'ml-dsa-87') {
+    console.error('  --algorithm must be ed25519 or ml-dsa-87 (omit it to write both pairs).');
+    process.exitCode = 1;
+    return;
+  }
+  if (all && algorithmArg !== undefined) {
+    console.error('  --all and --algorithm are mutually exclusive.');
+    process.exitCode = 1;
+    return;
+  }
+  const selected: SignatureAlgorithm[] = algorithmArg !== undefined
+    ? [algorithmArg as SignatureAlgorithm]
+    : ['ed25519', 'ml-dsa-87'];
+  const fileNames = (algorithm: SignatureAlgorithm): readonly string[] => {
+    if (keySet === 'build') {
+      return algorithm === 'ed25519'
+        ? ['build-signing-private.pem', 'build-signing-public.pem']
+        : ['build-signing-mldsa-private.pem', 'build-signing-mldsa-public.pem'];
+    }
+    return algorithm === 'ed25519'
+      ? ['event-ed25519-private.pem', 'event-ed25519-public.pem']
+      : ['event-mldsa-private.pem', 'event-mldsa-public.pem'];
+  };
+  try {
+    execFileSync('git', ['ls-files', '--error-unmatch', dirName], { cwd: ROOT, stdio: 'ignore' });
+    console.error(`refusing: ${dirName} is tracked by git; untrack it before generating keys`);
+    process.exitCode = 1;
+    return;
+  } catch {
+    // Not tracked, proceed.
+  }
+  const existing = selected.flatMap(fileNames).filter((name) => existsSync(join(keysDir, name)));
+  if (existing.length > 0 && !force) {
+    console.error(`refusing to overwrite existing key files: ${existing.join(', ')}; pass --force (or --algorithm <pair> --force) to rotate`);
+    process.exitCode = 1;
+    return;
+  }
+  mkdirSync(keysDir, { recursive: true });
+  const planned = selected.map((algorithm) => ({
+    algorithm,
+    ...generateSigningKeyPair(algorithm),
+  }));
+  const staged: Array<{ name: string; tmp: string; target: string }> = [];
+  try {
+    for (const pair of planned) {
+      const files = fileNames(pair.algorithm);
+      const contents = [pair.privateKeyPem, pair.publicKeyPem];
+      files.forEach((name, index) => {
+        const target = join(keysDir, name);
+        const tmp = `${target}.tmp`;
+        writeFileSync(tmp, contents[index]!);
+        staged.push({ name, tmp, target });
+      });
+    }
+  } catch (err) {
+    for (const file of staged) rmSync(file.tmp, { force: true });
+    console.error(`  keygen failed before replacing anything: ${(err as Error).message}`);
+    process.exitCode = 1;
+    return;
+  }
+  const replaced: string[] = [];
+  for (const file of staged) {
+    try {
+      renameSync(file.tmp, file.target);
+      replaced.push(file.name);
+    } catch (err) {
+      console.error(`  keygen failed while replacing ${file.name}: ${(err as Error).message}`);
+      console.error(`  already replaced (old files were not deleted): ${replaced.join(', ') || '(none)'}`);
+      console.error(`  staged but not renamed: ${staged.filter((s) => !replaced.includes(s.name)).map((s) => s.name).join(', ')}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+  console.log(`${keySet} signing keys generated (gitignored):`);
+  if (keySet === 'build') {
+    console.log(`  private: ${join(keysDir, 'build-signing-private.pem')} -> set BUILD_SIGNING_PRIVATE_PEM (never commit, never print)`);
+    console.log(`  public:  ${join(keysDir, 'build-signing-public.pem')} -> set BUILD_SIGNING_PUBLIC_PEM for verification`);
+    console.log(`  mldsa private: ${join(keysDir, 'build-signing-mldsa-private.pem')} -> set BUILD_SIGNING_MLDSA_PRIVATE_PEM`);
+    console.log(`  mldsa public:  ${join(keysDir, 'build-signing-mldsa-public.pem')} -> set BUILD_SIGNING_MLDSA_PUBLIC_PEM`);
+  } else {
+    console.log(`  private: ${join(keysDir, 'event-ed25519-private.pem')} -> set EVENT_SIGNING_PRIVATE_KEY_PEM (never commit, never print)`);
+    console.log(`  public:  ${join(keysDir, 'event-ed25519-public.pem')} -> set EVENT_SIGNING_PUBLIC_KEY_PEM for verification`);
+    console.log(`  mldsa private: ${join(keysDir, 'event-mldsa-private.pem')} -> set EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM`);
+    console.log(`  mldsa public:  ${join(keysDir, 'event-mldsa-public.pem')} -> set EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM`);
+  }
+}
+
+/**
  * H10 supply-chain commands (ADR-024): `build gate|sbom|keygen|sign|verify`.
  *
  * The gate is the commit/release blocker; sign runs the full release gate
@@ -1379,82 +1526,7 @@ async function buildCommand(): Promise<void> {
   }
 
   if (sub === 'keygen') {
-    const keysDir = join(ROOT, '.build-keys');
-    const algorithmIndex = process.argv.indexOf('--algorithm');
-    const algorithmArg = algorithmIndex >= 0 ? process.argv[algorithmIndex + 1] : undefined;
-    const all = process.argv.includes('--all');
-    const force = process.argv.includes('--force');
-    if (algorithmArg !== undefined && algorithmArg !== 'ed25519' && algorithmArg !== 'ml-dsa-87') {
-      console.error('  --algorithm must be ed25519 or ml-dsa-87 (omit it to write both pairs).');
-      process.exitCode = 1;
-      return;
-    }
-    if (all && algorithmArg !== undefined) {
-      console.error('  --all and --algorithm are mutually exclusive.');
-      process.exitCode = 1;
-      return;
-    }
-    const selected: SignatureAlgorithm[] = algorithmArg !== undefined
-      ? [algorithmArg as SignatureAlgorithm]
-      : ['ed25519', 'ml-dsa-87'];
-    const fileNames = (algorithm: SignatureAlgorithm): readonly string[] => algorithm === 'ed25519'
-      ? ['build-signing-private.pem', 'build-signing-public.pem']
-      : ['build-signing-mldsa-private.pem', 'build-signing-mldsa-public.pem'];
-    try {
-      execFileSync('git', ['ls-files', '--error-unmatch', '.build-keys'], { cwd: ROOT, stdio: 'ignore' });
-      console.error('refusing: .build-keys is tracked by git; untrack it before generating keys');
-      process.exitCode = 1;
-      return;
-    } catch {
-      // Not tracked, proceed.
-    }
-    const existing = selected.flatMap(fileNames).filter((name) => existsSync(join(keysDir, name)));
-    if (existing.length > 0 && !force) {
-      console.error(`refusing to overwrite existing key files: ${existing.join(', ')} — pass --force (or --algorithm <pair> --force) to rotate`);
-      process.exitCode = 1;
-      return;
-    }
-    mkdirSync(keysDir, { recursive: true });
-    const planned = selected.map((algorithm) => ({
-      algorithm,
-      ...generateSigningKeyPair(algorithm),
-    }));
-    const staged: Array<{ name: string; tmp: string; target: string }> = [];
-    try {
-      for (const pair of planned) {
-        const files = fileNames(pair.algorithm);
-        const contents = [pair.privateKeyPem, pair.publicKeyPem];
-        files.forEach((name, index) => {
-          const target = join(keysDir, name);
-          const tmp = `${target}.tmp`;
-          writeFileSync(tmp, contents[index]!);
-          staged.push({ name, tmp, target });
-        });
-      }
-    } catch (err) {
-      for (const file of staged) rmSync(file.tmp, { force: true });
-      console.error(`  keygen failed before replacing anything: ${(err as Error).message}`);
-      process.exitCode = 1;
-      return;
-    }
-    const replaced: string[] = [];
-    for (const file of staged) {
-      try {
-        renameSync(file.tmp, file.target);
-        replaced.push(file.name);
-      } catch (err) {
-        console.error(`  keygen failed while replacing ${file.name}: ${(err as Error).message}`);
-        console.error(`  already replaced (old files were not deleted): ${replaced.join(', ') || '(none)'}`);
-        console.error(`  staged but not renamed: ${staged.filter((s) => !replaced.includes(s.name)).map((s) => s.name).join(', ')}`);
-        process.exitCode = 1;
-        return;
-      }
-    }
-    console.log('build signing keys generated (gitignored):');
-    console.log(`  private: ${join(keysDir, 'build-signing-private.pem')} -> set BUILD_SIGNING_PRIVATE_PEM (never commit, never print)`);
-    console.log(`  public:  ${join(keysDir, 'build-signing-public.pem')} -> set BUILD_SIGNING_PUBLIC_PEM for verification`);
-    console.log(`  mldsa private: ${join(keysDir, 'build-signing-mldsa-private.pem')} -> set BUILD_SIGNING_MLDSA_PRIVATE_PEM`);
-    console.log(`  mldsa public:  ${join(keysDir, 'build-signing-mldsa-public.pem')} -> set BUILD_SIGNING_MLDSA_PUBLIC_PEM`);
+    runKeygen('build');
     return;
   }
 
@@ -1852,13 +1924,13 @@ async function updateCommand(): Promise<void> {
       return;
     }
     const suite = signatureSuiteFromEnv();
-    const buildKeys = buildSigningKeys();
-    const missing = suite.filter((algorithm) => buildKeys.private[algorithm] === undefined);
+    const privateKeys = buildPrivateSigningKeys();
+    const missing = suite.filter((algorithm) => privateKeys[algorithm] === undefined);
     if (missing.length > 0) {
       const names = missing
         .map((algorithm) => algorithm === 'ed25519' ? 'BUILD_SIGNING_PRIVATE_PEM' : 'BUILD_SIGNING_MLDSA_PRIVATE_PEM')
         .join(', ');
-      console.error(`  ${names} is not set — refusing to sign a v2 rollback grant with suite ${suite.join('+')} (fail closed).`);
+      console.error(`  ${names} is not set; refusing to sign a v2 rollback grant with suite ${suite.join('+')} (fail closed).`);
       process.exitCode = 1;
       return;
     }
@@ -1896,15 +1968,15 @@ async function updateCommand(): Promise<void> {
     };
     let signature: SignatureMap;
     try {
-      signature = signRollbackGrantV2(grant, buildKeys.private);
+      signature = signRollbackGrantV2(grant, privateKeys);
     } catch (err) {
-      console.error(`  signing refused: ${(err as Error).message} — fail closed.`);
+      console.error(`  signing refused: ${(err as Error).message}; fail closed.`);
       process.exitCode = 1;
       return;
     }
     writeFileSync(join(artifactsDir, 'rollback-grant.json'), `${JSON.stringify(grant, null, 2)}\n`);
     writeFileSync(join(artifactsDir, 'rollback-grant.sig.json'), `${JSON.stringify({ signatures: signature }, null, 2)}\n`);
-    line('rollback grant signed', 'SIGNED', `v${current} -> v${targetVersion} suite=${suite.join('+')} (generation ${generation}, single-use, mark preserved) — reason: ${reason}`);
+    line('rollback grant signed', 'SIGNED', `v${current} -> v${targetVersion} suite=${suite.join('+')} (generation ${generation}, single-use, mark preserved); reason: ${reason}`);
     return;
   }
 
@@ -2476,6 +2548,15 @@ if (command === 'demo') await demo();
 else if (command === 'attack') await attack();
 else if (command === 'adversarial') await adversarialCommand();
 else if (command === 'benchmark') await benchmark();
+else if (command === 'keygen') {
+  const target = argv[1] ?? 'event';
+  if (target !== 'event') {
+    console.error(`unknown keygen target: ${target} (try event; use "build keygen" for the release key set)`);
+    process.exitCode = 1;
+  } else {
+    runKeygen('event');
+  }
+}
 else if (command === 'build') await buildCommand();
 else if (command === 'update') await updateCommand();
 else if (command === 'incident') await incidentCommand();

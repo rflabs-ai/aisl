@@ -74,7 +74,8 @@ rest of the story.
 - **Model gateway:** provider-agnostic port; untrusted output through a
   whitelist parser; a classification egress gate on every provider call.
 - **Verification + evidence:** post-execution checks; a hash-chained,
-  Ed25519-signed, append-only event log with per-classification sealed content,
+  Ed25519-signed per event, append-only event log with per-classification
+  sealed content, v2 bundles and checkpoints signed by Ed25519 + ML-DSA-87,
   head-hash anchor, offline bundle verification, and authorized audit query.
 - **Reliability:** output guard (evidence-bound claims, fallback ladder,
   sealed originals) so the text channel is constrained too.
@@ -95,7 +96,7 @@ package.
 ## Quick start
 
 Requires **Node.js >= 24.18.0** (native TypeScript execution, `node:test`,
-`node:sqlite`, and native ML-DSA-87 via OpenSSL 3.5 — no build step).
+`node:sqlite`, and native ML-DSA-87 via OpenSSL 3.5, no build step).
 
 ```bash
 npm install                 # runtime + dev deps: jose, postgres, typescript, @types/node
@@ -112,10 +113,13 @@ Optional environment:
   warning is emitted (fail-closed still holds; capabilities just don't survive
   restarts).
 - `EVENT_SIGNING_PRIVATE_KEY_PEM` + `EVENT_SIGNING_PUBLIC_KEY_PEM`,
-  `EVIDENCE_SEALING_KEY`, `SECRET_MASTER_KEY` — the durable keys. Demo,
+  `EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM` + `EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM`,
+  `EVIDENCE_SEALING_KEY`, `SECRET_MASTER_KEY` - the durable keys. Demo,
   benchmark, and the attack harness run with ephemeral keys on purpose and warn
-  about it; set these to silence the warnings and keep evidence readable after
-  a restart. See `DEPLOYMENT.md`.
+  about it. A missing ML-DSA event private key refuses a production bundle or
+  checkpoint write unless `AISL_ALLOW_EPHEMERAL_KEYS=1` is set explicitly.
+  Set these to silence the warnings and keep evidence readable after a
+  restart. See `DEPLOYMENT.md`.
 - `EVENT_STORE=postgres` + `DATABASE_URL` — opt into the Postgres event backend.
   Ambient `DATABASE_URL` alone flips nothing. `EVENT_STORE=postgres` without
   `DATABASE_URL` refuses to start rather than fall back to memory.

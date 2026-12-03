@@ -798,4 +798,20 @@ describe('H11: chain-key precondition (audit ticket 01)', () => {
     assert.match(refusal ?? '', /cannot verify/);
     assert.match(refusal ?? '', /EVENT_SIGNING_PRIVATE_KEY_PEM/);
   });
+
+  test('the precondition refuses when the ML-DSA event pair is missing', () => {
+    const log = new EventLog();
+    appendEvent(log);
+    const refusal = chainKeyRefusal(log, {
+      publicKey: eventPublicKey(),
+      publicKeyConfigured: true,
+      env: {
+        ...process.env,
+        EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM: '',
+        EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM: '',
+      },
+    });
+    assert.match(refusal ?? '', /EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM/);
+    assert.match(refusal ?? '', /EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM/);
+  });
 });

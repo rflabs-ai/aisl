@@ -3,8 +3,10 @@
 node_modules/
 # npm-shrinkwrap.json is committed per ADR-015 (dependency admission policy).
 # It is the lockfile npm actually publishes; package-lock.json is never shipped.
-# .build-keys/ holds dev-only signing keys (H10, ADR-024) — never committed.
+# .build-keys/ holds dev-only signing keys (H10, ADR-024) - never committed.
 .build-keys/
+# .event-keys/ holds dev-only Ed25519 + ML-DSA-87 event keys (ADR-046).
+.event-keys/
 *.db
 *.db-journal
 *.log

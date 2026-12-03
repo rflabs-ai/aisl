@@ -24,6 +24,70 @@ was left, and what the next session should pick up.
 
 ---
 
+### SESSION 50 - 2026-12-03 - opencode/ml-dsa-evidence-chain (0.2.0)
+
+**Did:**
+- Implemented `docs/plans/2026-12-03-ml-dsa-evidence-chain.md` (ADR-046).
+  New `src/signature-suite.ts` and `src/signing-keys.ts`; v2 bundles,
+  checkpoints, build manifests, update descriptors, and rollback grants carry
+  one Ed25519 + ML-DSA-87 suite in the signed body and require every entry.
+  The verifier floor is `AISL_REQUIRED_SIGNATURES` (default `ml-dsa-87`).
+- Raised the runtime floor to Node >= 24.18.0 (`engines`, `.nvmrc`, CI matrix,
+  `assertCryptoRuntime`, README/DEPLOYMENT/setup scripts) and bumped
+  `@types/node` to the 24 line.
+- Raised all legacy gates: `allowLegacy` defaults false everywhere; v1
+  artifacts verify only with the explicit opt-in plus an Ed25519 key. A missing
+  public key is a refusal, never "valid, unchecked".
+- Production writes never mint an ephemeral ML-DSA key. `bundleFromEvents`,
+  `createCheckpoint`, and the build/update signers read durable PEMs and throw
+  before signing when a suite entry is missing.
+- Key policy is suite-aware; `server`/`persistent` require the ML-DSA event
+  pair when the write suite includes ML-DSA, and the CLI/server refuse a write
+  suite that omits the required suite.
+- `build keygen` and `keygen:event` write four PEMs per key set (Ed25519 +
+  ML-DSA-87) with temp-then-rename, per-pair `--algorithm`, and a preflight
+  refusal before any replacement.
+- `build sign/verify`, `update sign/verify/apply/grant/rollback`, and
+  `evidence checkpoint/verify` select the sidecar by artifact version
+  (`.sig` for v1, `.sig.json` for v2); a malformed v2 sidecar refuses and never
+  falls back.
+- Docs: ADR-046; Claims 8, 19, 21, 32, 34, 39; THREAT_MODEL rows and TM-004;
+  README, DEPLOYMENT, CURRENT_STATE, ROADMAP; new CHANGELOG; RELEASES row.
+- Measured the v2 anchor at 1,000 events (recorded in `CURRENT_STATE.md` and
+  ticket 24).
+
+**Left:**
+- The committed `artifacts/build-manifest.json` is still the v1 historical
+  artifact and was not re-signed; a release re-signs a v2 manifest after the
+  tree is final (the release ceremony is operator-owned). `build verify`
+  accepts it only with `--allow-legacy`.
+- No key IDs in 0.2.0. Rotation is a flag day.
+- Per-event signatures remain Ed25519. Phase 2 (per-event ML-DSA or a Merkle
+  batch root) is due by 2027-01-15 or above 10,000 events/day.
+- The 23 Postgres-gated tests were not run for this snapshot.
+
+**Next session should:**
+- Decide phase 2 from the measured anchor cost, or ship a key-ID design if
+  rotation without a flag day is required.
+- At the next release, run `npm run build:keygen --algorithm ml-dsa-87` beside
+  the existing Ed25519 build pair, then `npm run build:sign` on the final tree
+  and commit the v2 manifest + `build-manifest.sig.json`.
+
+**Evidence:**
+- Six slice commits on `feat/ml-dsa-evidence-chain` (`51f144e` runtime floor,
+  `43cf241` primitives/keys, `07b6c20` bundles/checkpoints, `27bc049`
+  manifests, `9639e40` descriptors/grants, this commit docs/release).
+- Final gate: 932 tests, 909 pass, 0 fail, 23 Postgres-mode skips; typecheck
+  clean.
+- `npm run demo`: exit 0 (section 11 v2 offline verify; section 21 v2 update
+  chain).
+- `npm run benchmark`: SLO pass; 2,565 events; v2 bundle at 1,000 events =
+  552,452 bytes, sign 8.371 ms, verify 82.82 ms; checkpoint sign 0.862 ms,
+  verify 0.484 ms; both valid.
+- `node scripts/pack-release.mjs`: pass.
+
+---
+
 ### SESSION 49 - 2026-11-12 - opencode/positioning, naming, and portfolio survey
 
 **Did:**

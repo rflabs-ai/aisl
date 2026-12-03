@@ -1,6 +1,11 @@
 # CURRENT STATE
 
-Honest snapshot. Updated after the release-readiness audit (2026-11-12).
+Honest snapshot. Updated after the ML-DSA evidence-chain migration (2026-12-03).
+Release 0.2.0 raises the Node floor to `>= 24.18.0` (native ML-DSA-87 needs
+OpenSSL 3.5) and moves every new bundle, checkpoint, build manifest, update
+descriptor, and rollback grant to one Ed25519 + ML-DSA-87 suite (ADR-046). Per-
+event signatures remain Ed25519; v1 artifacts are legacy and require
+`allowLegacy: true`. This is a breaking floor change for the public package.
 Stage 0 (ADR-020) and Stage 1 (M16, ADR-021) are
 fully [DONE]: deterministic document ingestion, read-only Git integration, the
 capability-request persistence seam, the developer setup scripts, the minimal
@@ -54,23 +59,25 @@ provable by `npm test`. Recommended order and reasoning:
 
 ## What exists
 
-TypeScript foundation on Node 24, ~16,200 lines of source across 60 modules
+TypeScript foundation on Node 24.18.0, ~18,100 lines of source across 62 modules
 (comments and blanks included)
-(`src/` — `ingestion.ts`, `git-reader.ts`, `supply-chain.ts`,
+(`src/`: `ingestion.ts`, `git-reader.ts`, `supply-chain.ts`,
 `rest-anchors.ts`, `updates.ts`, `incident.ts`, `health.ts`, `anchors.ts`,
+`signature-suite.ts`, `signing-keys.ts`,
 `retention.ts`, `adversarial.ts`, `policy-analysis.ts`, and
-`incident-store-pg.ts` are the latest additions), 879 tests
-(`tests/`, `security-tests/`; 857 pass, 22 Postgres-mode tests skip cleanly
+`incident-store-pg.ts` are the latest additions), 932 tests
+(`tests/`, `security-tests/`; 909 pass, 23 Postgres-mode tests skip cleanly
 without `DATABASE_URL`), a 12-case attack
 corpus (`security-attacks/`), legitimate-task fixtures and a document corpus
 (`security-fixtures/`), three policy fixtures (`tests/fixtures/policy/`), five
 threat models (`threat-models/`), a measured benchmark (`benchmarks/results.json`),
 a static operator UI (`tools/ui/index.html`), developer setup scripts
 (`scripts/setup.ps1`, `scripts/setup.sh`), the supply-chain gate artifacts
-(`artifacts/sbom.json` — the committed SBOM review baseline;
-`artifacts/build-manifest.json` + `.sig` — the first signed release manifest;
+(`artifacts/sbom.json` - the committed SBOM review baseline;
+`artifacts/build-manifest.json` + `.sig` - the first signed release manifest,
+v1 historical; v2 writes `build-manifest.sig.json`;
 the per-instance update state `artifacts/update-state.json` is runtime-only,
-gitignored — H12; the H14 adversarial baseline `artifacts/adversarial-baseline.json`
+gitignored (H12); the H14 adversarial baseline `artifacts/adversarial-baseline.json`
 is committed while its per-run report is gitignored), and this documentation set.
 
 Runtime dependencies: **2** (`jose` — JWT/JWK verification, ADR-015;
@@ -92,12 +99,17 @@ Dev dependencies: `typescript`, `@types/node`.
   reuse is denied.
 - **IdP outage degraded mode (M2):** Distinct `denyReason: 'idp-unavailable'`
   and operator-visible health status via `getIdPHealth()`.
-- **Evidence hardening (M3):** per-event Ed25519 signatures, head-hash anchor
-  file, append-only SQLite enforcement (`BEFORE UPDATE/DELETE` triggers),
+- **Evidence hardening (M3, M18):** per-event Ed25519 signatures, head-hash
+  anchor file, append-only SQLite enforcement (`BEFORE UPDATE/DELETE` triggers),
   offline `verifyBundle()` that operates on the exported bundle without
-  database access. The EventLog class exposes only `append`, `all`,
-  `forTenant`, `verify`, `bundle`, `anchor`, `flushAnchors`, and `close` — no
-  update or delete methods. (`src/events.ts`.)
+  database access. V2 bundles and checkpoints carry one signed suite,
+  defaulting to Ed25519 + ML-DSA-87, and every entry must verify; the verifier
+  floor is `AISL_REQUIRED_SIGNATURES` (default `ml-dsa-87`). V1 artifacts are
+  legacy and require `allowLegacy: true`. The EventLog class exposes only
+  `append`, `all`,
+  `forTenant`, `verify`, `bundle`, `anchor`, `flushAnchors`, and `close`: no
+  update or delete methods. (`src/events.ts`, `src/signature-suite.ts`,
+  `src/signing-keys.ts`.)
 - **Capability revocation (M4):** `AuthorizationService.revoke(capabilityId, reason)`
   adds the id to an in-memory revocation set; the next `authorize()` call returns
   `deny` with `denyReason: 'capability-revoked'`. In-process propagation is
@@ -430,30 +442,29 @@ Dev dependencies: `typescript`, `@types/node`.
   `unanchored: true` — never silently anchored. `createCheckpoint` signs an
   `asl-anchor-checkpoint` with the existing event key; `verifyCheckpoint`
   refuses truncation, rewrite (even by a host attacker who re-signs the whole
-  chain), broken chaining, same-seq forks, and bad signatures — the operator
+  chain), broken chaining, same-seq forks, and bad signatures. The operator
   holds it off-host (H11's "store the runtime cannot rewrite", no live service
   required). Timestamp regressions are reported as non-fatal anomalies;
   witness records carry the witness clock. `src/retention.ts` records legal
   holds as signed `evidence.hold`/`evidence.release` events
   (`RetentionLedger`, replayed from the log, tenant-bound); retention itself
-  is structural — no update/delete path at any layer. CLI:
+  is structural: no update/delete path at any layer. CLI:
   `node src/cli.ts evidence status|checkpoint|verify|witness|hold|release`
   (+ `npm run evidence:status`).
 - Typecheck: clean (`npx tsc --noEmit`).
 
 ## What was tested
 
-All 879 tests run (857 green; 22 Postgres-mode tests skip without
-`DATABASE_URL`/`RESTORE_DATABASE_URL`; the Postgres suites were verified
-live against a disposable `postgres:16` container — serialized run 893 tests,
-893 pass, 0 environment-gated skips, 0 fail). Coverage of the
-twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, M16, M17, H1, H10, H12, H13, H15, H2, H8, H11:
+All 932 tests run (909 green; 23 Postgres-mode tests skip without
+`DATABASE_URL`/`RESTORE_DATABASE_URL`; the Postgres suites were not run for
+this snapshot, so the numbers above are the skip-clean local run). Coverage of the
+twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, M16, M17, M18, H1, H10, H12, H13, H15, H2, H8, H11:
 
 1 no capability -> deny (3) | 2 model cannot mint (3) | 3 document cannot
 mint (2) | 4 tool cannot expand (2) | 5 expiry (2) | 6 attenuation (4) | 7
 decisions logged (2) | 8 tamper-evidence (5) | 9 tenant isolation (3) | 10
 network (3) | 11 secrets (2) | 12 fail closed (3) | **13 no unauthenticated
-principal (6)** | **M3 signatures/anchor/offline (14)** | **M4 authorization
+principal (6)** | **M3 signatures/anchor/offline (21)** | **M18 signature suite (19)** | **signing keys (6)** | **M4 authorization
 lifecycle (13)** | **M5 hierarchical matching (19)** | **M6 audit query + export (29)**
 | **M7 policy testing framework (12)** | **M8 reliability layer + R1-R3 (26)**
 | **M9 guard follow-ups + drift closure (26)** | **M10 assurance-target gate (5)**
@@ -464,13 +475,13 @@ lifecycle (13)** | **M5 hierarchical matching (19)** | **M6 audit query + export
 | **M15 Stage-0 closure (23: ingestion 8, git 7, UI 4, setup 3, capability-request persistence 1)**.
 | **M16 sandbox lifecycle (10: round trip + refusal 2, tenant isolation 2, limits + attestation 2, PDP-gated execute 2, exit sweep 1, seal-scan 1)**.
 | **H1 signed delegation (32: parent refusals 7, custody + audit-event 2, chain traceability 3, constraint/single-use dimensions 6, root-with-parent 2, extremes fuzz 11, structural src-wide scan 1)**; invariant 6 rewritten against signed parents (4).
-| **H10 supply chain (20: SBOM deterministic + complete 2, pins 4, drift gate 5, tree digest 2, manifest sign/verify 5)**.
-| **H12 secure updates (20: descriptor signature 4, chain vs live tree 4, anti-rollback 3, rollout 3, grant 4, structural invariants 2)**.
+| **H10 supply chain (27: SBOM deterministic + complete 2, pins 4, drift gate 5, tree digest 2, v1 manifest sign/verify 7, v2 suite 7)**.
+| **H12 secure updates (27: v2 descriptor signature 5, chain vs live tree 7, v1 legacy 2, anti-rollback 3, rollout 3, v2 grant 5, structural invariants 2)**.
 | **H13 incident response (37: acceptance + audit follow-ups 29 — unfreeze propagation and issuance-fence regressions, `revoke-cap` tenant scope, grant semantics; Postgres channel 7, of which 4 live, skip-clean without `DATABASE_URL`; import-cycle regression 1)**.
 | **H15 fail-closed availability (24: 19 acceptance — per-dependency fault matrix, recovery, false-denial pin, degraded mode, safety ordering, `/healthz` shape + structural no-secrets — plus 5 audit-follow-up regressions)**.
 | **H2 short-lived credentials (31: admission contract + 2000-case fuzz 8, end-to-end jose verification 6, workload derivation 6, revocation propagation 8, credential-in-log scanning 3)**.
 | **H8 cross-tenant isolation (24: probe 23 — 8 REST + 13 in-process + 2 Postgres-gated; plus 1 evidence-seal extension)**.
-| **H11 tamper-evident evidence (39: sinks 9 — fan-out, failure isolation, queue bound, token redaction, memory-world env exclusion; witness protocol 5, anchor reconciliation 10, checkpoints 7, federation rehydration 1, retention/holds 5; chain-key precondition 2 — audit follow-up)**.
+| **H11 tamper-evident evidence (44: sinks 9 - fan-out, failure isolation, queue bound, token redaction, memory-world env exclusion; witness protocol 5, anchor reconciliation 10, checkpoints 11, federation rehydration 1, retention/holds 5; chain-key precondition 3 - audit follow-up)**.
 
 Plus: policy semantics (10), capability integrity (5), evidence sealing (8),
 model output parsing (2), full attack corpus (12 + 3 aggregate), legitimate
@@ -496,6 +507,12 @@ reproducible (audit ticket 17):
 - SLO gate: all 14 assurance targets pass (10 hard, 4 advisory);
   `metrics.slo.pass = true`, exit code 0. M11 added no new hard targets and
   regressed none.
+- v2 anchor cost at 1,000 events (one run, 2026-12-03, Node 24.18.0):
+  benchmark event count 2,565; v2 bundle 552,452 bytes; bundle sign 8.371 ms;
+  bundle verify 82.82 ms; checkpoint sign 0.862 ms; checkpoint verify 0.484 ms;
+  both artifacts verified. Phase 2 (per-event ML-DSA or a Merkle batch root)
+  is triggered by 2027-01-15 or event volume above 10,000 events/day,
+  whichever comes first.
 
 These numbers describe a 12-case corpus written by the same person who wrote the
 code. They are not evidence of security against a competent adversary.
@@ -550,13 +567,21 @@ Ordered by severity.
    anchor is held outside the runtime's trust domain. **H11 closed the
    durability half (ADR-031)**: external anchor sinks (HTTP witness, second
    file), multi-source reconciliation (binding, truncation, **fork**), and
-   signed operator-held checkpoints catch a whole-log rewrite — even by a host
-   attacker who re-signs the chain — as long as one sink/checkpoint is off-host.
+   signed operator-held checkpoints catch a whole-log rewrite, even by a host
+   attacker who re-signs the chain, as long as one sink/checkpoint is off-host.
+   **ADR-046 (0.2.0)** adds the Ed25519 + ML-DSA-87 suite to new bundles and
+   checkpoints, so the rewrite requires both private keys or a break of both
+   algorithms; v1 anchors are legacy and refused by default.
    Residual risk: an attacker who controls the store AND every witness and
-   checkpoint (witness-operator collusion / split-view; see Claim 8).
-4. **Signing key from an environment variable**, unrotated, symmetric.
-   (Capability HMAC key; the Ed25519 event-signing key is generated per
-   process unless `EVENT_SIGNING_*_PEM` is set.)
+   checkpoint, or holds both event private keys (witness-operator collusion /
+   split-view; see Claim 8).
+4. **Signing keys from environment variables**, no key IDs, symmetric
+   capability key.
+   (Capability HMAC key; the Ed25519 + ML-DSA-87 event and build key sets are
+   read from PEM env vars and are generated per process only for Ed25519 when
+   unset. ML-DSA is never generated for a production write without an explicit
+   `allowEphemeral`. Rotation is a flag day in 0.2.0: re-sign or re-export
+   under the new key set.)
 5. **No resource limits at the process level.** The container sandbox enforces
    memory/CPU/PID limits when Docker is available; the host process itself has no
    quotas, timeouts, budgets, or rate limiting.
@@ -626,6 +651,13 @@ Ordered by severity.
 15. **No IdP circuit breaker.** Every request attempts JWKS fetch during outage.
     Rate limiting is left to the deployment (H15/ADR-027 resolved it as
     deployment territory: the reverse proxy owns request rate limits).
+16. **Per-event signatures remain Ed25519.** The v2 dual-algorithm guarantee
+    covers the portable bundle, checkpoint, build manifest, update descriptor,
+    and rollback grant, not bare events or `AuditExport`. The trigger for the
+    per-event decision (ML-DSA per event or a Merkle batch root signed per
+    checkpoint) is 2027-01-15 or event volume above 10,000 events/day,
+    whichever comes first. The measured 1,000-event v2 bundle is in the
+    benchmark (`evidence.v2Anchor`).
 
 ## What M2 closed
 

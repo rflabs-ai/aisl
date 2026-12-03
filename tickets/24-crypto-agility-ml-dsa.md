@@ -1,6 +1,6 @@
 # Ticket 24: Ed25519 is no longer a long-term anchor; move new evidence anchors to ML-DSA
 
-Status: open
+Status: implemented 2026-12-03 in 0.2.0 (ADR-046); phase-2 decision open.
 Area: cryptography / evidence plane
 Source: NSA CSA PP-26-4956 (2026-12-01), research note `notes-vault/research/ed25519-nsa-advisory/FINDINGS.md`.
 
@@ -22,13 +22,24 @@ Source: NSA CSA PP-26-4956 (2026-12-01), research note `notes-vault/research/ed2
 
 ## Done when
 
-- [ ] ADR landed and linked from `DECISIONS.md`.
-- [ ] v1 verification unchanged, proven by the existing M3, H10, H11, and H12 suites.
-- [ ] v2 checkpoint, manifest, and descriptor verify with ML-DSA-87.
-- [ ] A cross-algorithm signature is refused with a clean failure, not accepted and not thrown as a crash.
-- [ ] `npm run typecheck && npm test` green.
-- [ ] `SECURITY_CLAIMS.md` and `THREAT_MODEL.md` state the new assumption and residual.
-- [ ] Event volume measured and recorded for the phase 2 decision.
+- [x] ADR landed and linked from `DECISIONS.md` (ADR-046).
+- [x] v1 verification unchanged, proven by the existing M3, H10, H11, and H12 suites.
+- [x] v2 checkpoint, manifest, and descriptor verify with ML-DSA-87.
+- [x] A cross-algorithm signature is refused with a clean failure, not accepted and not thrown as a crash.
+- [x] `npm run typecheck && npm test` green.
+- [x] `SECURITY_CLAIMS.md` and `THREAT_MODEL.md` state the new assumption and residual.
+- [x] Event volume measured and recorded for the phase 2 decision.
+
+## Measurement (2026-12-03, Node 24.18.0)
+
+`npm run benchmark`: 2,565 events in the world chain; v2 anchor sample at
+1,000 events: bundle 552,452 bytes, sign 8.371 ms, verify 82.82 ms; checkpoint
+sign 0.862 ms, verify 0.484 ms; both artifacts verified. Recorded in
+`CURRENT_STATE.md` and `benchmarks/results.json` (`evidence.v2Anchor`).
+
+Phase 2 trigger: 2027-01-15 or event volume above 10,000 events/day, whichever
+comes first. Phase 2 chooses per-event ML-DSA or a Merkle batch root signed per
+checkpoint.
 
 ## Notes
 

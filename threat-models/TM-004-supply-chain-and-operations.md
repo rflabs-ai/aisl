@@ -3,7 +3,7 @@
 ## Scope
 
 Everything that can change what the system *is*: dependencies, the policy set,
-the signing key, the event store, and the people who administer them.
+the event signing key set, the event store, and the people who administer them.
 
 ## Adversary
 
@@ -28,10 +28,10 @@ has already gained write access to infrastructure.
 | Steal the signing key | forge capabilities; detection depends on audit review |
 | Rewrite the event log in place | **detected** by chain + signature verification; SQLite UPDATE/DELETE refused by append-only triggers |
 | Delete the event log entirely | **detected** when the bundle is reconciled against the head-hash anchor file (and the anchor is on a different trust domain); still **succeeds** as a destruction if both store and anchor are on attacker-controlled storage |
-| Rewrite the event log AND its local anchor consistently (the attacker holds the signing key) | **detected since H11 (ADR-031)** when at least one anchor sink or the operator-held checkpoint is off-host: multi-source reconciliation reports binding mismatches, an anchor source ahead of the bundle (`truncation`), and cross-source disagreement (`fork`); a signed `asl-anchor-checkpoint` refuses a truncated or rewritten chain even when the rewrite is fully re-signed (probe-proven). Still **succeeds** when the attacker controls the store and every witness/checkpoint. |
+| Rewrite the event log AND its local anchor consistently (the attacker holds both event private keys) | **detected since H11 (ADR-031)** when at least one anchor sink or the operator-held checkpoint is off-host: multi-source reconciliation reports binding mismatches, an anchor source ahead of the bundle (`truncation`), and cross-source disagreement (`fork`); a v2 `asl-anchor-checkpoint` (Ed25519 + ML-DSA-87, suite in the signed body) refuses a truncated or rewritten chain even when the rewrite is fully re-signed (probe-proven), and its digest binds the previous checkpoint's full signature set. v1 checkpoints and bundles are legacy and refused without `allowLegacy`, so a downgrade is not a silent path. Still **succeeds** when the attacker controls the store, every witness/checkpoint, AND both keys (or breaks both algorithms). |
 | Add a malicious dependency | **detected/limited** by the supply-chain gate (H10/ADR-024): exact pins, sha512 integrity + registry-pinned resolved URLs verified per lockfile entry, deterministic SBOM diffed against the committed `artifacts/sbom.json` baseline, and the `ADMITTED_RUNTIME_DEPS` allowlist — a new runtime dep fails the gate until an admission ADR lands in the same reviewed PR. A malicious update to an already-trusted dep is the residual (a version bump is a visible diff; content compromise inside a trusted version is outside this control). |
-| Direct code change | **detected/limited** since H10 (ADR-024): the signed build manifest binds `treeDigest` (git blob SHAs over all tracked files, outputs excluded), `sbomDigest`, and the gate result under an Ed25519 signature; `build verify` recomputes and refuses stale-source/stale-dependencies/bad-signature/gate-not-passed at deploy. Before a manifest exists, or with the signing key compromised, this path **succeeds** — that is the residual. |
-| Replay an old signed update (roll back to a vulnerable version) | **detected/limited** since H12 (ADR-025): the signed update descriptor must chain to the build manifest against the live tree AND beat the persisted high-water mark; a perfectly signed, stale descriptor is refused (`rollback-blocked`) and the mark never lowers, including under emergency rollback (the signed, single-use grant cannot re-open a burned version). Residual: an attacker who can delete the per-instance state file resets the mark — protect it like the manifest. |
+| Direct code change | **detected/limited** since H10 (ADR-024): the v2 signed build manifest binds `treeDigest` (git blob SHAs over all tracked files, outputs excluded), `sbomDigest`, and the gate result under an Ed25519 + ML-DSA-87 suite; `build verify` recomputes and refuses stale-source/stale-dependencies/bad-signature/gate-not-passed/missing-signature at deploy, and a v1 manifest requires `allowLegacy`. Before a manifest exists, or with both signing keys compromised, this path **succeeds**; that is the residual. |
+| Replay an old signed update (roll back to a vulnerable version) | **detected/limited** since H12 (ADR-025): the v2 signed update descriptor (Ed25519 + ML-DSA-87) must chain to the v2 build manifest against the live tree AND beat the persisted high-water mark; a perfectly signed, stale descriptor is refused (`rollback-blocked`) and the mark never lowers, including under emergency rollback (the signed, single-use v2 grant cannot re-open a burned version). A v1 descriptor or grant requires `allowLegacy`. Residual: an attacker who can delete the per-instance state file resets the mark; protect it like the manifest. |
 | Serve an unsigned update | **detected** since H12 (ADR-025): `update verify`/`update apply` refuse missing descriptor, missing signature, missing key env, and bad signature with distinct reasons — no path prints applied without the full chain. |
 | Contain a live incident (revoke a capability/session, freeze issuance, preserve evidence) | **mitigated/limited** since H13 (ADR-026): one `incident engage` freezes issuance + authorization (`incident-frozen`), revokes every registered capability + session in scope, and broadcasts through the multi-writer revocation channel (pull ≤ 1 s default, forced on issuance); `preserve` pages past the M6 cap into an offline-verifiable `asl-incident-bundle`. Residual: poll-based propagation, a channel writer can freeze (DoS is the H15 accepted trade), in-memory freeze state lost on restart without the Postgres channel, and the ROADMAP residual that the response can be slower than the attack. |
 | Administrator mints a broad capability | succeeds and is logged |
@@ -39,7 +39,10 @@ has already gained write access to infrastructure.
 ## Controls
 
 - Hash-chained events detect *modification*; Ed25519 per-event signatures
-  detect *forgery without the signing key*; the head-hash anchor file plus
+  detect *forgery without the signing key*; v2 bundles and checkpoints add an
+  ML-DSA-87 signature over the same canonical body, so a v2 artifact is forged
+  only by breaking both algorithms or holding both private keys; the head-hash
+  anchor file plus
   append-only SQLite triggers raise the bar from "edit one row" to "edit
   one row and one file in lock-step".
 - External anchoring (`src/anchors.ts`, H11/ADR-031): every head is published
@@ -59,12 +62,15 @@ has already gained write access to infrastructure.
   (`src/supply-chain.ts`, H10): SBOM diff vs the committed baseline, sha512
   integrity, registry-pinned resolved URLs, and the code-enforced
   `ADMITTED_RUNTIME_DEPS` allowlist.
-- The signed build manifest (`artifacts/build-manifest.json` + `.sig`) binds
-  source, dependencies, and gate result under an Ed25519 signature; deploy
-  verifies it before start (DEPLOYMENT.md). Residual: key custody is an env
-  var until ADR-008's KMS path; no transparency log (H11/Stage-3).
-- The signed update channel (`src/updates.ts`, H12/ADR-025) consumes that
-  manifest: descriptor signature → manifest verified against the live tree →
+- The v2 signed build manifest (`artifacts/build-manifest.json` +
+  `build-manifest.sig.json`) binds
+  source, dependencies, and gate result under an Ed25519 + ML-DSA-87 suite; deploy
+  verifies every entry before start (DEPLOYMENT.md). v1 metadata (`.sig`) is
+  legacy behind `allowLegacy`. Residual: key custody is an env var until
+  ADR-008's KMS path; no transparency log (H11/Stage-3).
+- The v2 signed update channel (`src/updates.ts`, H12/ADR-025) consumes that
+  manifest: descriptor suite → embedded manifest suite verified against the live
+  tree →
   the persisted high-water mark, which never lowers. Rollback exists only as
   a signed, single-use, backward-only grant; promotion through canary stages
   needs an explicit health pass and a failed pass halts stickily. Residual: a
@@ -92,11 +98,13 @@ has already gained write access to infrastructure.
 
 - Chain + signature verification proves internal consistency with cryptographic
   attribution. An attacker with host access can still rewrite both the
-  SQLite store and the anchor file *consistently* if they hold the signing
-  key — H11 (ADR-031) makes that detectable with an off-host sink or
+  SQLite store and the anchor file *consistently* if they hold both event
+  private keys. H11 (ADR-031) makes that detectable with an off-host sink or
   checkpoint (the re-signed rewrite fails the checkpoint; two sources
   disagreeing is a fork), but an attacker who controls every witness and
-  checkpoint leaves nothing to disagree with.
+  checkpoint leaves nothing to disagree with. v2 anchors require both
+  signatures; v1 artifacts are refused by default, so stripping the ML-DSA
+  half is a downgrade attempt, not a valid artifact.
 - No transparency-log publication yet (HARD stage); witness-operator
   collusion / split-view is not detectable by reconciliation alone.
 - No separation between "can deploy" and "can read data".
@@ -104,8 +112,11 @@ has already gained write access to infrastructure.
 ## Test methodology
 
 Invariant 8 (tamper detection); `tests/m3-evidence-hardening.test.ts`
-(signature tamper, tail truncation, anchor reconciliation, offline verifier,
-structural API check); `tests/policy.test.ts` deterministic evaluation;
+(v2 suite verification, signature tamper, tail truncation, v1 legacy opt-in,
+anchor reconciliation, offline verifier,
+structural API check); `tests/m18-signature-suite.test.ts` (suite primitives)
+and `tests/signing-keys.test.ts` (key resolution and no-ephemeral rule);
+`tests/policy.test.ts` deterministic evaluation;
 benchmark reports `hashChainValid` and `auditCompleteness` on every run;
 `tests/h10-supply-chain.test.ts` (SBOM determinism + drift gate, pin/integrity
 refusals, tree-digest staleness, manifest sign/verify fail-closed);
@@ -130,11 +141,12 @@ legal holds with cross-tenant refusal and structural no-delete checks).
 
 MEDIUM when the anchor file and store share the runtime's trust domain and no
 checkpoint is taken; LOW when an H11 witness or operator-held checkpoint is
-off-host and honest — a re-signed rewrite fails the checkpoint and a witness
+off-host and honest: a re-signed rewrite fails the checkpoint and a witness
 ahead of the bundle exposes truncation. An attacker who controls the store
 AND every witness and checkpoint leaves nothing to reconcile against;
 witness-operator collusion / split-view requires multi-party public
-transparency logs (HARD stage). Closing the remaining gap requires
+transparency logs (HARD stage). A v2 anchor also requires both event private
+keys or a break of both algorithms. Closing the remaining gap requires
 hardware-backed keys, signed-key bundles, periodic transparency-log
-publication, and dual control for policy changes — none of which is a
+publication, and dual control for policy changes, none of which is a
 software feature alone.

@@ -3309,3 +3309,82 @@ against.
 - *Squash history to a single `v1` commit.* Removes the audit trail the product
   sells, and the 2026-11-01 note already reserved that choice for a commercial
   entity, not for a source release.
+
+---
+
+## ADR-046: Evidence anchors carry one Ed25519 + ML-DSA-87 signature suite
+
+**Status:** accepted 2026-12-03. Releases in 0.2.0.
+
+**Context:** the NSA advisory PP-26-4956 (2026-12-01) lists EdDSA among the
+algorithms not approved in CNSA 2.0 and names ML-DSA-87 as the signature
+algorithm for CNSA 2.0. It does not say Ed25519 is broken, and no public break
+exists as of this date. Ed25519 is 128-bit classical, though, and aisl's only
+authenticity anchor on its low-volume surfaces (portable bundle, checkpoint,
+build manifest, update descriptor, rollback grant) was a single Ed25519
+signature. Ticket 24 asks for the migration; ticket 25 asks that the anchor
+chain algorithms instead of choosing one.
+
+**Decision:** every new v2 authenticity anchor carries one ordered
+`signatureSuite` inside the signed body, defaulting to
+`['ed25519','ml-dsa-87']`, and one signature per entry. Verification requires
+every entry, rejects unknown, duplicate, missing, or extra algorithms, and
+keeps a separate verifier floor (`AISL_REQUIRED_SIGNATURES`, default
+`['ml-dsa-87']`) so an artifact cannot lower its own strength. Both signatures
+are Ed25519 and ML-DSA-87 over `canonicalJson(body)` where the body includes
+the suite and excludes the signature map. Sidecars carry only signatures.
+
+The write suite and the required suite are separate. The CLI and server refuse
+to start when the write suite does not satisfy the required suite. A deployment
+that deliberately writes Ed25519-only must also lower the verifier floor
+explicitly; that is a documented downgrade, never a default.
+
+Legacy v1 artifacts (Ed25519 only) verify only with `allowLegacy: true` and an
+Ed25519 key. They are refused by default with `legacy-refused`. There is no
+automatic v1 fallback and no malformed-sidecar fallback.
+
+Per-event signatures stay Ed25519 in this release. A 64-byte Ed25519 signature
+becomes 4,627 bytes with ML-DSA-87; whether to pay that per event, or to sign a
+Merkle batch root per checkpoint, is the phase-2 decision. The trigger is
+2027-01-15 or an event volume above 10,000 events/day, whichever comes first.
+The measurement is recorded in `CURRENT_STATE.md` and ticket 24.
+
+The Node floor is `>= 24.18.0` because native ML-DSA-87 needs OpenSSL 3.5.
+`assertCryptoRuntime` is the real gate; `engines` is advisory. No runtime
+dependency is added.
+
+**Consequences:**
+
+- A v2 anchor is forged only by breaking both algorithms or holding both
+  private keys. The two keys are one signing host and one key directory in
+  0.2.0: this is not two trust domains, and the claims say so.
+- A verifier must hold both public keys. A missing key is a refusal
+  (`missing-public-key`), never "valid, unchecked".
+- A v2 artifact is not readable by the 0.1.x binary. Verifiers must be
+  upgraded before a signer writes v2.
+- Existing Ed25519-only deployments mint the ML-DSA pair before starting a
+  server; a missing ML-DSA private key refuses a production bundle or
+  checkpoint write instead of minting an artifact no restart can verify.
+- `AuditExport` stays Ed25519-only. The v2 guarantee belongs to the portable
+  bundle and checkpoint, not to an audit export.
+- There are no key IDs in 0.2.0. Rotation is a flag day: re-sign or re-export
+  artifacts under the new key set. A key-ID design is a separate ticket if
+  rotation without a flag day is required.
+- Checkpoints should be taken at most every 1,000 events or every 24 hours;
+  `DEPLOYMENT.md` records the interval.
+
+**Alternatives rejected:**
+
+- *`@noble/post-quantum` to keep Node 22.* Adds a runtime dependency and a
+  second crypto implementation to audit; native OpenSSL is already present and
+  is the smaller surface.
+- *ML-DSA-87 only, no Ed25519.* Loses the classical verifier and makes every
+  existing Ed25519 tooling path a flag day at once. The suite keeps both and
+  lets an operator drop Ed25519 by config when ready.
+- *An algorithm-choice field on the artifact (signatureAlgorithm).* A choice
+  lets the artifact pick its own strength and makes a downgrade look valid.
+  A suite plus an independent verifier floor does not.
+- *A suite in the sidecar.* The sidecar is not signed; putting the suite there
+  lets an attacker relabel the artifact. The suite is in the signed body.
+- *Per-event ML-DSA now.* 4,627 bytes per event (about 70x the Ed25519 size)
+  before the event-volume decision; deferred to the measured phase 2.

@@ -1,6 +1,6 @@
 # Ticket 25: signature suite chain for the v2 evidence envelope
 
-Status: open
+Status: implemented 2026-12-03 in 0.2.0 (ADR-046).
 Area: cryptography / evidence plane
 Depends on: ticket 24 (ML-DSA-87 key plumbing)
 Source: `notes-vault/research/ed25519-nsa-advisory/FINDINGS.md`.
@@ -40,13 +40,13 @@ Ed25519 and ML-DSA.
 
 ## Acceptance
 
-- [ ] A checkpoint signed by both verifies only when both verify.
-- [ ] Dropping either signature fails with a named reason.
-- [ ] A new artifact cannot be written with an Ed25519-only suite unless the
+- [x] A checkpoint signed by both verifies only when both verify.
+- [x] Dropping either signature fails with a named reason.
+- [x] A new artifact cannot be written with an Ed25519-only suite unless the
       legacy flag is explicit.
-- [ ] A v1 bundle verifies unchanged.
-- [ ] `npm run typecheck && npm test` green.
-- [ ] Claims and TM-004 state "forge both" and the residual: a break of both
+- [x] A v1 bundle verifies unchanged.
+- [x] `npm run typecheck && npm test` green.
+- [x] Claims and TM-004 state "forge both" and the residual: a break of both
       algorithms, or compromise of both keys, defeats the chain.
 
 ## Notes

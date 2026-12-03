@@ -170,7 +170,11 @@ residual risk, as required. Status markers apply: **[DONE]** / **[NEXT]** / **[ 
   the same day (ADR-036), which unblocks the rest of the runtime track: next is
   **H7** (data-flow continued into egress DLP) or **H5**, with **H6/H9**
   serialized behind them on `src/runtime.ts`. H5-H7 and H9 remain the open
-  Stage 2 items.
+  Stage 2 items. **Crypto-agility [DONE, 0.2.0]** (ADR-046; tickets 24/25) -
+  every new bundle, checkpoint, build manifest, update descriptor, and rollback
+  grant carries one Ed25519 + ML-DSA-87 suite and requires every entry; the
+  Node floor is 24.18.0; v1 artifacts are legacy behind `allowLegacy`. Per-event
+  ML-DSA is deferred to phase 2 (2027-01-15 or 10,000 events/day).
 
   **Working order (agreed 2026-10-12).** **H14** (continuous adversarial
   evaluation) and **H3** (policy adversarial) run first and in parallel —

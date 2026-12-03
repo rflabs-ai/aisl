@@ -186,8 +186,7 @@ export function eventPublicKeys(env: NodeJS.ProcessEnv = process.env): Signature
  * Build/release signing material. Partial by design: a caller that requires a
  * pair checks for it and fails closed. Keys are read for the write suite.
  */
-export function buildSigningKeys(env: NodeJS.ProcessEnv = process.env): SigningKeyMaterial {
-  const privateKeys: SignaturePrivateKeys = {};
+export function buildSigningKeys(env: NodeJS.ProcessEnv = process.env): SigningKeyMaterial {  const privateKeys: SignaturePrivateKeys = {};
   const publicKeys: SignaturePublicKeys = {};
   for (const algorithm of signatureSuiteFromEnv(env)) {
     const privatePem = nonEmpty(env[BUILD_PRIVATE_ENV[algorithm]]);
@@ -201,6 +200,20 @@ export function buildSigningKeys(env: NodeJS.ProcessEnv = process.env): SigningK
     }
   }
   return { private: privateKeys, public: publicKeys };
+}
+
+/**
+ * Private build keys only. Signing paths that do not need to verify (the
+ * rollback grant) use this so a malformed or absent public PEM cannot block a
+ * signing operation.
+ */
+export function buildPrivateSigningKeys(env: NodeJS.ProcessEnv = process.env): SignaturePrivateKeys {
+  const keys: SignaturePrivateKeys = {};
+  for (const algorithm of signatureSuiteFromEnv(env)) {
+    const privatePem = nonEmpty(env[BUILD_PRIVATE_ENV[algorithm]]);
+    if (privatePem !== undefined) keys[algorithm] = readPrivate(privatePem, algorithm);
+  }
+  return keys;
 }
 
 /** Clear the event-key cache (tests that vary the environment). */

@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { EventLog, verifyBundle, bundleFromEvents, eventPublicKey, GENESIS_HASH, type SecurityEvent } from '../src/events.ts';
+import { EventLog, verifyBundle, bundleFromEvents, eventPublicKey, eventSigningKeyPair, GENESIS_HASH, type SecurityEvent } from '../src/events.ts';
 import { eventPublicKeys } from '../src/signing-keys.ts';
 // Pins durable Ed25519 + ML-DSA-87 event keys for this process.
 import '../src/testing.ts';
@@ -304,6 +304,35 @@ describe('M3: offline verifier (no database access)', () => {
       assert.equal(legacy.legacy, true);
       assert.deepEqual([...legacy.signatureAlgorithms], ['ed25519']);
     }
+  });
+
+  test('a v2 bundle relabeled v1 and stripped of its suite is refused by default', () => {
+    const log = new EventLog();
+    appendEvent(log);
+    const parsed = JSON.parse(log.bundle()) as Record<string, unknown>;
+    const relabeled = {
+      algorithm: 'sha256-chain-ed25519-v1',
+      genesis: parsed.genesis,
+      events: parsed.events,
+      head: parsed.head,
+    };
+    const result = verifyBundle(JSON.stringify(relabeled), { publicKeys: PUBLIC_KEYS });
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join('|'), /legacy-refused/);
+  });
+
+  test('a v2 bundle whose suite omits the required ML-DSA is refused', () => {
+    const log = new EventLog();
+    appendEvent(log);
+    const edOnly = bundleFromEvents(log.all(), {
+      suite: ['ed25519'],
+      privateKeys: { ed25519: eventSigningKeyPair().privateKey },
+    });
+    const result = verifyBundle(edOnly, { publicKeys: PUBLIC_KEYS });
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join('|'), /signature-suite-mismatch/);
+    const lowered = verifyBundle(edOnly, { publicKeys: PUBLIC_KEYS, required: ['ed25519'] });
+    assert.equal(lowered.valid, true, lowered.errors.join('; '));
   });
 
   test('an undefined metadata value does not change the exported hash', () => {

@@ -243,9 +243,13 @@ transparency log or WORM bucket is a deployment-level concern, HARD stage).
 
 **Claim:** Modifying, deleting, reordering, or appending events is detected.
 Tail truncation (removing the newest events) is detected when the bundle is
-reconciled against the head hash recorded in the anchor file. Each event is
-signed with an Ed25519 key separate from the HMAC capability signing key, and
-the verifier works offline against the exported bundle.
+reconciled against the head hash recorded in the anchor file. New bundles and
+checkpoints carry one signed suite (`signatureSuite`) and one signature per
+algorithm, defaulting to Ed25519 + ML-DSA-87; every entry must verify. Per-event
+signatures remain Ed25519. v1 artifacts (Ed25519 only) are legacy and verify
+only with `allowLegacy: true` plus an Ed25519 key. The verifier's floor is
+`AISL_REQUIRED_SIGNATURES` (default `ml-dsa-87`), independent of the artifact's
+own suite.
 
 **Mechanism:** SHA-256 hash chain over canonical JSON of each event including
 the previous event's hash (`eventBody`/`eventHash`, `src/events.ts`); Ed25519
@@ -259,50 +263,64 @@ persistence drops) cannot make a stored event irreproducible after reload
 (`src/events.ts`); head-hash anchor file (`<seq>:<eventHash>\n`,
 `appendAnchorLine`, `src/events.ts`); standalone `verifyBundle()` verifier
 that operates
-entirely on an exported bundle plus optional public key and anchor content
-(`src/events.ts`). **H11 (ADR-031):** external anchor sinks
+entirely on an exported bundle plus optional public keys and anchor content
+(`src/events.ts`). The v2 bundle body signs `signatureSuite` and one signature
+per entry over `canonicalJson(body)` (`src/signature-suite.ts`); v2 verification
+requires the signature map keys to equal the suite exactly, rejects unknown,
+duplicate, missing, or extra algorithms, and treats a missing public key as a
+refusal. **H11 (ADR-031):** external anchor sinks
 (`src/anchors.ts`) publish every head to operator-configured witnesses
 (`HttpAnchorSink`, a second `FileAnchorSink`) without blocking an append;
-`verifyAnchoredEvidence` reconciles any number of anchor sources — line/event
+`verifyAnchoredEvidence` reconciles any number of anchor sources: line/event
 binding, head coverage, a source ahead of the bundle head = tail truncation,
 two sources disagreeing at one seq = **fork**; `createCheckpoint` /
 `verifyCheckpoint` sign and verify an operator-held `asl-anchor-checkpoint`
-with the same event key (no new key), refusing truncation, rewrite, broken
-chaining, same-seq forks, and bad signatures. Timestamp regressions are
+with the event key set (Ed25519 + ML-DSA-87 by default, no new authority),
+refusing truncation, rewrite, broken chaining, same-seq forks, and bad
+signatures. A v2 checkpoint digest covers the full artifact including its
+signature map, so the previous checkpoint's signatures are bound into the chain.
+Timestamp regressions are
 reported as non-fatal anomalies; witness records carry the witness clock.
 
 **Threat model:** TM-004 (evidence store as a target).
 
 **Assumptions:** the anchor file path is on a medium the attacker cannot
 silently rewrite (filesystem ACLs, WORM storage, or a customer-held witness).
-The signing key is kept separate from the evidence store.
+The signing key set is kept separate from the evidence store.
 
 **Evidence:** invariant 8 tests; M3 tests (`tests/m3-evidence-hardening.test.ts`,
-14 cases including signature tamper, tail truncation, anchor tampering,
-offline verify, metadata-with-undefined persist/reload, and the structural
-check that EventLog has no update or delete method); benchmark `hashChainValid`.
+21 cases including v2 suite verification, a dropped ML-DSA signature, v1
+legacy opt-in, a relabeled v2 artifact, a suite below the verifier floor,
+raw-array/AuditExport legacy refusal, signature tamper, tail
+truncation, anchor tampering, offline verify, metadata-with-undefined
+persist/reload, and the structural
+check that EventLog has no update or delete method); `tests/m18-signature-suite.test.ts`
+(19 cases) for the suite primitive; benchmark `hashChainValid`.
 
 **Test:** `tests/invariants.test.ts` invariant 8;
-`tests/m3-evidence-hardening.test.ts`.
+`tests/m3-evidence-hardening.test.ts`; `tests/m18-signature-suite.test.ts`.
 
-**Known limitations:** a host attacker who holds the signing key can rewrite
-the event store and a local anchor file *consistently* — H11 (ADR-031) closes
-this whenever at least one anchor sink or the operator-held checkpoint lives
-outside the runtime's trust domain (a truncated chain re-signed with the same
-key fails the checkpoint; cross-source disagreement is reported as a fork).
-The remaining residual is an attacker who controls the store **and every
-witness and checkpoint** (including a colluding/split-view witness operator) —
+**Known limitations:** a host attacker who holds both event private keys can
+rewrite the event store and a local anchor file *consistently*. H11 (ADR-031)
+closes this whenever at least one anchor sink or the operator-held checkpoint
+lives outside the runtime's trust domain (a truncated chain re-signed with the
+same keys fails the checkpoint; cross-source disagreement is reported as a
+fork). A v1 artifact is refused by default; accepting one is an explicit
+`allowLegacy: true` decision, not a fallback. The remaining residual is an
+attacker who controls the store **and every witness and checkpoint** (including
+a colluding/split-view witness operator),
 that is the residual risk. Verification without the
-public key still detects modification and tail truncation via the hash chain;
-signature verification is what proves *who* signed each event. Rotation of
-the signing key is not implemented — a key compromise requires re-signing
-history (a migration, not a flag), same caveat as ADR-013.
+public keys still detects modification and tail truncation via the hash chain;
+signature verification is what proves *who* signed each artifact. Rotation of
+the event key set is not implemented (no key IDs in 0.2.0): a key compromise
+requires re-signing history (a migration, not a flag), same caveat as ADR-013.
 
 **Residual risk:** LOW when an H11 witness or checkpoint is off-host and HONEST
 (a signed checkpoint catches a full re-signed rewrite; a witness ahead of the
 bundle catches truncation); MEDIUM when the anchor file and the store share the
 runtime's trust domain and no checkpoint is taken; the named residual is an
-attacker who controls every witness and checkpoint — multi-party public
+attacker who controls every witness and checkpoint or holds both event private
+keys; multi-party public
 transparency logs are the HARD-stage upgrade. Hardware-backed key custody
 (HSM/TPM) remains a HARD-stage item.
 
@@ -704,43 +722,71 @@ impact from fail-closed.
 
 ---
 
-## Claim 19 — Per-event Ed25519 signatures prove who wrote each event (M3)
+## Claim 19 - Per-event Ed25519 plus an Ed25519+ML-DSA-87 bundle and checkpoint chain (M3, M18)
 
 **Claim:** Every event appended to the evidence log is signed with an Ed25519
-key pair generated by the runtime. The signature covers the canonical JSON of
+key pair. The signature covers the canonical JSON of
 the event body (every field except `eventHash` and `signature`). `EventLog.verify()`
-checks the signature when a public key is supplied, and the standalone
-`verifyBundle()` does the same offline.
+checks the signature when a public key is supplied. Per-event signatures remain
+Ed25519: a 64-byte signature is cheap enough for every append, and adding
+ML-DSA per event (4,627 bytes) waits for the phase-2 decision. The portable
+bundle (`bundleFromEvents`, v2 by default) and the operator-held checkpoint
+(`createCheckpoint`, v2 by default) carry one signed suite, defaulting to
+Ed25519 + ML-DSA-87, and every entry must verify. A forger must break both
+algorithms or hold both private keys.
 
 **Mechanism:** `node:crypto` `generateKeyPairSync('ed25519')`
-(`eventSigningKeyPair`); `signEventBody` / `verifyEventSignature` over the
-canonical body (`src/events.ts`); the signing key is independent of the HMAC
-capability signing key (ADR-002, ADR-004); the public key is exported via
-`eventPublicKey()` (`src/events.ts`) for distribution.
+(`eventSigningKeyPair`, `src/signing-keys.ts`); `signEventBody` /
+`verifyEventSignature` over the
+canonical body (`src/events.ts`); the signing key set is independent of the HMAC
+capability signing key (ADR-002, ADR-004). v2 bundles and checkpoints sign
+`canonicalJson(body)` with every algorithm in `body.signatureSuite`
+(`signSignatureMap`) and store only base64 signatures; `verifySignatureMap`
+requires the signature map keys to equal the suite, a public key per entry, and
+the verifier floor from `AISL_REQUIRED_SIGNATURES` (default `ml-dsa-87`). Public
+keys are distributed via `eventPublicKeys()` (`src/signing-keys.ts`) or the
+`EVENT_SIGNING_PUBLIC_KEY_PEM` / `EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM` vars.
 
-**Threat model:** TM-004 (repudiation).
+**Threat model:** TM-004 (repudiation; forged evidence anchors).
 
-**Assumptions:** the runtime process holds the private signing key for the
-duration of an append. In a multi-node deployment the key is shared via KMS
-or HSM (future work); today the key is in process memory and is not durable
-across restarts unless `EVENT_SIGNING_PRIVATE_KEY_PEM` is set.
+**Assumptions:** the runtime process holds the private signing keys for the
+duration of an append or anchor write. In a multi-node deployment the keys are
+shared via KMS or HSM (future work); today the keys are in process memory and
+are not durable across restarts unless the PEM env vars are set. The ML-DSA
+private key is never generated implicitly for a production write: a missing key
+throws before signing unless the caller explicitly allows an ephemeral key for
+a demo.
 
-**Evidence:** M3 test suite — `tampering with an event field breaks the signature`,
-`a signature produced by the wrong key is rejected`, `a bundle with a forged
-signature is rejected`, `an exported bundle verifies offline against the public key`.
+**Evidence:** M3 test suite (21 cases) - `tampering with an event field breaks
+the signature`, `a signature produced by the wrong key is rejected`, `a bundle
+with a forged per-event signature is rejected`, `an exported v2 bundle verifies
+offline against both public keys`, `dropping the ML-DSA signature fails with a
+named algorithm`, and the v1 legacy opt-in. `tests/m18-signature-suite.test.ts`
+(19 cases) covers both algorithms signing and verifying the same body, missing
+and extra entries, corrupt signatures, cross-body replay, the verifier floor,
+missing keys, suite env parsing, and the runtime floor.
+`tests/signing-keys.test.ts` (6 cases) covers derivation, partial build
+material, the no-ephemeral ML-DSA rule, no generation on the public path, cache
+reset, and no key material in artifacts or errors.
 
-**Test:** `tests/m3-evidence-hardening.test.ts`.
+**Test:** `tests/m3-evidence-hardening.test.ts`;
+`tests/m18-signature-suite.test.ts`; `tests/signing-keys.test.ts`.
 
-**Known limitations:** today the runtime generates an ephemeral key per process
-unless `EVENT_SIGNING_PRIVATE_KEY_PEM` and `EVENT_SIGNING_PUBLIC_KEY_PEM` are
-supplied. This means the public key must be exported and held by the
-verification side; an event signed by yesterday's process cannot be
-verified today without the matching PEM. KMS-backed key custody, key
-rotation, and signed-key bundles are HARD-stage items.
+**Known limitations:** per-event signatures are Ed25519-only, and the
+`AuditExport` shape is Ed25519-only; neither is the v2 bundle. A verifier that
+supplies only an Ed25519 key cannot check the ML-DSA half and is refused with
+`missing-public-key`. Two keys in one process are not two trust domains: one
+signing host holds both private keys until key custody is split. There are no
+key IDs in 0.2.0, so rotation is a flag day: re-sign or re-export artifacts
+under the new key set. KMS-backed key custody, key IDs, and signed-key bundles
+are HARD-stage items.
 
-**Residual risk:** key loss or compromise. A signing key in process memory
-without hardware backing is exposed to any attacker with host access at the
-moment of signing. Production: HSM/TPM (HARD stage).
+**Residual risk:** both algorithms broken, or both private keys held. A signing
+key in process memory without hardware backing is exposed to any attacker with
+host access at the moment of signing. A break of Ed25519 alone does not forge a
+v2 bundle or checkpoint, and a break of ML-DSA-87 alone does not either; the
+current node floor check and the required-suite floor keep a one-algorithm
+downgrade from being accepted silently. Production: HSM/TPM (HARD stage).
 
 ---
 
@@ -787,7 +833,10 @@ authenticated principal, an explicit capability granting `query.audit` on the
 synthetic `audit-log:<tenantId>` resource, and a matching policy allow rule.
 Tenant scope is derived strictly from the authenticated principal; cross-tenant
 queries fail closed (`tenant-mismatch`). Exported bundles preserve Ed25519
-signatures and event hashes for offline `verifyBundle()` verification.
+signatures and event hashes for offline `verifyBundle()` verification. The
+`AuditExport` shape is Ed25519-only and is not the v2 bundle: it verifies only
+with `allowLegacy: true` plus an Ed25519 key, and the default refuses it with
+`legacy-refused`.
 
 **Mechanism:** `AuditQueryService` (`src/audit-query.ts`) validates service-side
 query bounds (limit ≤ 1000, offset ≥ 0; time range ≤ 90 days when both bounds
@@ -806,7 +855,8 @@ policy-side. Storage query via `EventLog.query()` (`src/events.ts`) executes
 parameterized SQL against `security_events`; `AuditExport.fromSeq` / `toSeq`
 are the seq values of the first and last events actually returned (result
 bounds, not the requested filter bounds), so `previousHead` is the in-chain
-predecessor of the slice and `verifyBundle()` can validate it offline.
+predecessor of the slice and `verifyBundle()` can validate it offline on the
+explicit legacy path (`allowLegacy: true`, Ed25519 key).
 
 **Threat model:** TM-004 (evidence store as a target), TM-003 (one store, many tenants).
 
@@ -830,6 +880,9 @@ completeness, SQLite parity, and sealed content confidentiality.
 **Known limitations:** in-process query only; multi-node audit aggregation and
 distributed query federation are H13. Sealed outputs stay sealed; plaintext
 inspection requires a separate `evidence.decrypt` authorization. The
+`AuditExport` artifact is Ed25519-only and is not upgraded by this claim: the
+v2 both-algorithm guarantee belongs to the portable bundle (Claim 8/19), not to
+an audit export. The
 `audit.export`-implied-by-`query.audit` rule is encoded in two code sites
 (`verifyCapability` and the PDP candidate filter); a future third audit action
 must be handled in both, or the rule factored into one shared helper.
@@ -1478,9 +1531,11 @@ the claim covers the registry's surface, not a deployment that leaks it.
 **Claim:** Every commit that changes the dependency set fails the
 supply-chain gate until the SBOM baseline is regenerated in a reviewed PR;
 every runtime dependency is exact-pinned, integrity-hashed, registry-pinned,
-and named in the code-enforced allowlist; and a build manifest — when issued —
-refuses to verify unless the signature is valid, both digests match the live
-repository, and the recorded gate fields all say the full gate passed.
+and named in the code-enforced allowlist; and a build manifest, when issued,
+refuses to verify unless every signature in its suite is valid, both digests
+match the live repository, and the recorded gate fields all say the full gate
+passed. v2 manifests carry Ed25519 + ML-DSA-87 by default; v1 manifests are
+legacy and verify only with `allowLegacy: true`.
 Verification is fail-closed with distinct reasons; no path prints
 "verified" without a verified signature over a matching recomputed state.
 
@@ -1497,27 +1552,32 @@ requires a `sha512-` integrity value and a `https://registry.npmjs.org/`
 resolved URL on every lockfile package and catches a direct-dep pin/lockfile
 version mismatch; `checkRuntimeAllowlist` refuses any runtime dep outside
 `ADMITTED_RUNTIME_DEPS` (jose — ADR-015, postgres — ADR-018). Malformed
-manifest/lockfile/baseline is a violation, never a crash-past. The build
-manifest is Ed25519-signed over its canonical form; `build sign` runs the
+manifest/lockfile/baseline is a violation, never a crash-past. A v2 build
+manifest carries `signatureSuite` inside the signed body and one sidecar
+signature per algorithm (`build-manifest.sig.json`); `signManifestV2` refuses an
+unsorted suite and `verifyManifest` verifies every entry with the verifier floor
+from `AISL_REQUIRED_SIGNATURES`. v1 manifests (`build-manifest.sig`, Ed25519
+only) require `allowLegacy: true`. `build sign` runs the
 full release gate (typecheck + tests + supply-chain) first and refuses to
 sign on any failure; `verifyManifest` checks structure → gate fields →
-signature → `sbomDigest`+`runtimeDeps` (dependencies first: a lockfile change
+signature suite → `sbomDigest`+`runtimeDeps` (dependencies first: a lockfile change
 also changes the tree digest, so the specific reason wins) → `treeDigest`
 (over `git ls-files -s` blob SHAs, `artifacts/*` and `benchmarks/results.json`
-excluded — committed-content hashes, platform-independent by construction).
+excluded: committed-content hashes, platform-independent by construction).
 
 **Threat model:** TM-004 (malicious dependency; direct code change;
 "rewrite the event log" class of host-access attacks extends to the source
 tree), H10's recorded residuals (trusted maintainer going rogue; a malicious
 update to an already-trusted dep inside a pinned version).
 
-**Assumptions:** the Ed25519 release key is held by the honest signer and not
-by an adversary (custody is an env var until ADR-008's KMS path — the same
+**Assumptions:** the release key set (Ed25519 + ML-DSA-87 by default) is held
+by the honest signer and not
+by an adversary (custody is an env var until ADR-008's KMS path; the same
 known-gap #4 family); `git ls-files` reports the true tracked set; the gate
 runs wherever the commit or release is produced (locally via the pre-commit
-hook — hooks are untracked; CI wiring is documented, not in-repo).
+hook; hooks are untracked; CI wiring is documented, not in-repo).
 
-**Evidence:** `tests/h10-supply-chain.test.ts` — 20 cases (written
+**Evidence:** `tests/h10-supply-chain.test.ts`: 27 cases (written
 red-first): SBOM determinism and direct/transitive/dev completeness with
 integrity + registry assertions; exact pins pass on the committed manifest
 and refuse `^`/`~`/`*`/`>=`/`1.x` fixtures naming each dep; lockfile
@@ -1529,7 +1589,13 @@ repository state; the tree digest is deterministic, artifacts-exclusion
 holds, and staging a source change flips it; sign/verify round trip;
 verify refuses tampered payload, foreign key, stale source, stale
 dependencies, and gate-not-passed with distinct reasons; garbage key
-material refuses (verify) and throws (sign).
+material refuses (verify) and throws (sign). v2 cases: a manifest plus
+`.sig.json` verifies with both keys; dropping the ML-DSA sidecar signature
+fails `missing-signature`; a string sidecar against a v2 body is
+`signature-suite-mismatch`; an unsorted suite is refused at sign time;
+`generateSigningKeyPair('ml-dsa-87')` round-trips; a v1 manifest without
+`allowLegacy` is `legacy-refused`; a v2 manifest cannot be passed to the v1
+signer (type check).
 
 **Test:** `tests/h10-supply-chain.test.ts`; the gate runs in the pre-commit
 hook and `npm run supply-chain`.
@@ -1546,8 +1612,9 @@ path, not an accepted-by-silence gap.
 **Residual risk:** a trusted maintainer going rogue is unchanged by any
 software control here — the gate raises the cost of a malicious dependency
 from "edit a JSON file" to "forge a reviewable diff AND land an admission
-ADR in the same PR". An attacker with host access who also holds the signing
-key can sign anything; that is the key-custody residual, not a gate defect.
+ADR in the same PR". An attacker with host access who also holds both signing
+private keys can sign anything; that is the key-custody residual, not a gate
+defect. A break of one algorithm alone does not forge a v2 manifest.
 
 ---
 
@@ -1630,16 +1697,24 @@ state, descriptor, grant, or refusal message carries key material.
 
 **Mechanism:** `src/updates.ts` (ADR-025), CLI `node src/cli.ts update
 sign|verify|apply|promote|status|grant|rollback`. The chain: descriptor
-structure (`not-an-update`/`bad-stages`/`bad-version`) → Ed25519 descriptor
-signature (`bad-signature`, `no-verification-key`) → embedded manifest via
-H10 `verifyManifest` (`manifest-rejected:<inner reason>` — stale-source,
-stale-dependencies, gate-not-passed, bad-signature all surface) →
+structure (`not-an-update`/`bad-stages`/`bad-version`) → the descriptor's
+signed suite (`signature-suite-mismatch`/`missing-public-key`/
+`missing-signature`/`bad-signature`) → embedded manifest via
+H10 `verifyManifest` (`manifest-rejected:<inner reason>`: stale-source,
+stale-dependencies, gate-not-passed, bad-signature, missing-signature all
+surface) →
 high-water mark (`rollback-blocked`) → atomic state write (temp + rename;
-corrupt state → `state-malformed`, never a reset to zero). Rollback grants
-are signed with the same release key, single-use (from-version must equal
+corrupt state → `state-malformed`, never a reset to zero). A v2 descriptor
+carries `signatureSuite` and `manifestSignatures`; its embedded manifest is a
+v2 manifest, and both suites must verify. A v1 descriptor (Ed25519 only, with
+`manifestSignature`) is legacy and requires `allowLegacy: true`. A mixed
+descriptor/manifest version is refused with `signature-suite-mismatch`.
+Rollback grants
+are signed with the release key set, single-use (from-version must equal
 current AND the grant's `generation` must equal the state's
 `rollbackGeneration`, which increments on use — a used grant stays used even
 if its from-version becomes current again), and leave the mark untouched.
+v2 grants carry their own suite; v1 grants are legacy behind `allowLegacy`.
 Stages must ascend and end at 100
 (`bad-stages`); `apply` lands canary; `promote` advances one stage per pass;
 failed health → `halted` (sticky).
@@ -1649,28 +1724,35 @@ failure modes — rollback to a vulnerable version, unsigned update, update as
 RCE with high privilege; M18 (project-raven's unsigned self-update is RCE by
 design — this seam is its gate).
 
-**Assumptions:** the release-signing key is held by an honest custodian (the
-ADR-008 env posture; one key signs builds and updates); the caller-supplied
-health signal is truthful; the per-instance state file lives on storage the
-update process does not share with an untrusted writer.
+**Assumptions:** the release key set (Ed25519 + ML-DSA-87 by default) is held
+by an honest custodian (the ADR-008 env posture; the same key set signs builds
+and updates); the caller-supplied health signal is truthful; the per-instance
+state file lives on storage the update process does not share with an
+untrusted writer.
 
-**Evidence:** `tests/h12-secure-updates.test.ts` — 20 cases (written
-red-first): descriptor round trip + tamper/wrong-key/garbage-sig refusals;
-structure/stages/version refusals before any signature claim; missing-key
-refusal; full chain vs live fixture repo with inner-manifest refusals
-(forged sig, stale source, gate-not-passed) surfaced as
-`manifest-rejected`; apply advances the mark and persists across loads;
+**Evidence:** `tests/h12-secure-updates.test.ts` — 27 cases (written
+red-first): v2 descriptor round trip with both keys; tamper/wrong-key/
+corrupt-signature refusals; dropping either descriptor signature
+(`missing-signature`); structure/stages/version refusals before any signature
+claim; missing-key refusal; full v2 chain vs live fixture repo with
+inner-manifest refusals (forged sig, dropped signature, stale source,
+gate-not-passed) surfaced as
+`manifest-rejected`; a v2 descriptor embedding a v1 manifest refused and a v1
+descriptor embedding a v2 manifest refused (`signature-suite-mismatch`);
+apply advances the mark and persists across loads;
 stale signed descriptor refused with the mark holding; corrupt state file
 refused, not overwritten; sticky halt (a passing signal does not clear it);
 one-stage-per-pass promotion to `promoted` with `no-pending-rollout`
-afterward; no default-healthy promote; signed grant moves `current` back
-without lowering the mark and cannot be replayed; burned version stays
+afterward; no default-healthy promote; v2 signed grant moves `current` back
+without lowering the mark and cannot be replayed; dropping either grant
+signature fails; burned version stays
 burned (re-apply refused, next version applies); a used grant stays used
 even when its from-version becomes current again (audit 01 regression,
 generation mismatch refuses, a fresh grant at the current generation still
 works); distinct grant refusals
-(structure, signature, key, direction) with no state mutation; structural
-invariant — no key material in state/descriptor/grant/signatures/refusal
+(structure, signature, key, direction) with no state mutation; v1
+descriptor and grant verify only with `allowLegacy`; structural
+invariant: no key material in state/descriptor/grant/signatures/refusal
 text, state shape exactly the declared contract.
 
 **Test:** `tests/h12-secure-updates.test.ts`; demo section 21 exercises the
@@ -1689,9 +1771,11 @@ why it is code-written only, atomic, and gitignored per instance).
 
 **Residual risk:** a *signed but malicious* release — the ROADMAP-stated
 residual and H10's trusted-maintainer residual, unchanged by this control: a
-compromised release key or coerced maintainer signs anything. H12 raises the
-cost of rollback-and-unsigned attacks to "forge a signature AND beat a mark
-that never goes down"; it does not raise the cost of signing a bad release.
+compromised release key set or coerced maintainer signs anything. H12 raises
+the cost of rollback-and-unsigned attacks to "forge both signatures AND beat a
+mark that never goes down"; it does not raise the cost of signing a bad
+release. A break of one algorithm alone does not forge a v2 descriptor or
+grant.
 
 ---
 
@@ -2078,7 +2162,11 @@ the bundle head is tail truncation, two sources disagreeing at one seq is a
 reported fork, and a bundle head no source anchors fails closed as
 `unanchored`. A signed checkpoint binds `(seq, headHash)` and chains to its
 predecessor; it refuses a truncated chain, a rewritten event at the bound seq,
-a broken chain link, a same-seq fork, and a bad signature. Anchor publication
+a broken chain link, a same-seq fork, and a bad signature. A v2 checkpoint
+carries the Ed25519 + ML-DSA-87 suite and every entry must verify; its digest
+covers the full artifact, so the previous checkpoint's signatures are bound
+into the chain (Claim 8 owns the mechanism detail). A v1 checkpoint is legacy
+and verifies only with `allowLegacy: true`. Anchor publication
 never blocks an evidence append, and a failing witness is loud (counters +
 fixed-label error) rather than silent. Legal holds are signed
 `evidence.hold`/`evidence.release` events replayed into a tenant-bound ledger;
@@ -2089,7 +2177,8 @@ update/delete path exists at any storage layer.
 `FileAnchorSink`, `HttpAnchorSink` — bounded queue, kick + `flushAnchors()`,
 env-only bearer token never logged; `parseAnchorLines`,
 `verifyAnchoredEvidence`, `createCheckpoint`/`verifyCheckpoint` signed with the
-existing event key; `fetchWitnessHeads` shape-validates the witness response
+existing event key set (v2: Ed25519 + ML-DSA-87, suite in the signed body;
+`fetchWitnessHeads` shape-validates the witness response
 and never echoes its body). `src/events.ts` fans every append out to the
 configured sinks (a throwing sink is wrapped) and reports timestamp
 regressions in `VerificationResult.timestampAnomalies`.
@@ -2108,16 +2197,18 @@ runtime's trust domain (filesystem ACLs/WORM mount, an operator-held file, or
 a witness host); the witness token, when configured, is secret; the witness
 operator does not collude with the attacker.
 
-**Evidence:** `tests/h11-tamper-evident-evidence.test.ts` (39: sink fan-out +
+**Evidence:** `tests/h11-tamper-evident-evidence.test.ts` (44: sink fan-out +
 failure isolation + queue bound + token-redaction + memory-world env exclusion
 9; witness protocol 5;
 anchor reconciliation — binding, truncation, gap, fork, unanchored tail,
 timestamp anomalies 10; checkpoints — round trip, truncation, full re-signed
-rewrite, tamper/wrong key, chaining/fork, signed eventCount mismatch 7;
+rewrite, tamper/wrong key, chaining/fork, signed eventCount mismatch, dropping
+either suite signature, v1 legacy opt-in, anchored pass-through of both keys,
+stripping the previous checkpoint's ML-DSA signature 11;
 federation head rehydration 1;
 holds — record, release, rebuild, cross-tenant refusal, structural no-delete 5;
 chain-key precondition — verifiable chain passes, foreign-key chain refuses
-with the shared-key hint 2).
+with the shared-key hint, a missing ML-DSA pair refuses 3).
 Plus the H8 probe's `retention-ledger-tenancy` row. The red run —
 `ERR_MODULE_NOT_FOUND` before the module existed — is captured at
 `.scratch/h11/red.txt`. Demo section 24 shows two anchor sources + a checkpoint
@@ -2132,7 +2223,9 @@ time of that milestone: 716 tests / 695 pass / 0 fail / 21 Postgres-mode skips.
 internally but is reported `unanchored` — external corroboration is only as
 good as what the verifier is given. Checkpoints verify the **full dense chain
 from seq 0**; a tenant slice must be anchored per-event (slice bundles verify
-with `contiguous: false` semantics via `verifyBundle`). The HTTP witness
+with `contiguous: false` semantics via `verifyBundle`). A v1 checkpoint is
+legacy and refused without `allowLegacy: true`; the v2 dual-algorithm mechanism
+and its residual are Claim 8's. The HTTP witness
 protocol has no paging above 100,000 heads (`ponytail:` upgrade path named).
 Publication is best-effort: a witness outage reduces granularity and a queue
 overflow drops the oldest points (counted). Clock anomalies are reported, not
@@ -2142,7 +2235,10 @@ future prune path, not a live deletion operation — there is none.
 **Residual risk:** an attacker who controls the store, the local anchor, every
 witness, and the operator's checkpoints leaves no external evidence to
 disagree with (H11's named residual); witness-operator collusion or a
-coordinated split view is not detectable by reconciliation alone — multi-party
+coordinated split view is not detectable by reconciliation alone. A v2
+checkpoint additionally requires both event private keys or a break of both
+algorithms; holding one key (or breaking one algorithm) does not rewrite it.
+Multi-party
 public transparency logs are the HARD-stage upgrade. Signing-key custody and
 rotation remain ADR-008-family residuals.
 

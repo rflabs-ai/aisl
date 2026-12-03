@@ -1,12 +1,12 @@
 {
   "type": "asl-build-manifest",
-  "version": 1,
-  "gitHead": "107bcff591550adc0e5f6329a84a1e7d676ae188",
+  "version": 2,
+  "gitHead": "553067a4e5ee2207ff529e99c07dada6f071d80b",
   "source": {
-    "treeDigest": "sha256-ae003b9e30fce8237038efd792662e5aefdf562cdc22f23fce19614a57086884"
+    "treeDigest": "sha256-6a6eee3cf8be4e0f41d2af94e76590562f8fb9ab3de896fa63a9e6c14b23b340"
   },
   "dependencies": {
-    "sbomDigest": "sha256-14b0008eb4572f506ec4a4c4e750a692b5f4d34443e5dd38e630fc944581b116",
+    "sbomDigest": "sha256-61c5811ebf1e40a31ad4ab84d3102651856fb64bd2b8b72226f367db3e0db567",
     "runtimeDeps": [
       "jose",
       "postgres"
@@ -17,6 +17,10 @@
     "tests": true,
     "supplyChain": true
   },
-  "issuedAt": "2026-11-25T13:51:23.994Z",
-  "issuedBy": "unidentified-operator"
+  "issuedAt": "2026-12-03T19:38:13.012Z",
+  "issuedBy": "dev key 2026-09-29 + ml-dsa-87 2026-12-03",
+  "signatureSuite": [
+    "ed25519",
+    "ml-dsa-87"
+  ]
 }

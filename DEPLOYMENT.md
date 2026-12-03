@@ -395,6 +395,15 @@ release flow is gate → sign → verify-before-start:
    `.sig`; `gitHead` inside the manifest records the commit it was signed
    from). Rotation is the ADR-008 path: new pair, re-sign, destroy the old
    private key, record the rotation.
+
+   **Ceremony record (2026-12-03, ML-DSA-87 dev key):** ML-DSA-87 pair
+   generated via `npm run build:keygen -- --algorithm ml-dsa-87` beside the
+   existing Ed25519 pair; public-key fingerprint
+   `sha256-82000dc6b91ce08ffa0a9dbdb1d65ed8799069c1ac8f6a4ab86b94a30c926486`;
+   `BUILD_SIGNING_IDENTITY = dev key 2026-09-29 + ml-dsa-87 2026-12-03`.
+   This is the key used for the signed 0.2.0 build manifest. Custody: working
+   copy in gitignored `.build-keys/`; the durable encrypted copy is still
+   pending the same offline container as the Ed25519 key.
 5. **Residuals:** no transparency-log publication of the manifest/SBOM
    (H11/Stage-3); no CI enforcement in-repo; a coerced maintainer with
    repo-write can still land a reviewed PR - H10 raises the cost, it does not

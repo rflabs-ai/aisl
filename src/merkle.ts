@@ -61,13 +61,11 @@ function splitPoint(size: number): number {
   return k;
 }
 
-export interface MerkleTree {
-  readonly leafCount: number;
-  readonly root: string;
-  proof(index: number): MerkleProof;
-}
-
-class Rfc6962Tree implements MerkleTree {
+/**
+ * One RFC 6962 tree for a batch. Build it once and call `proof` per event;
+ * the subtree cache keeps the whole batch linear in the number of nodes.
+ */
+export class MerkleTree {
   readonly leafCount: number;
   private readonly leaves: readonly string[];
   private readonly cache = new Map<string, string>();
@@ -123,7 +121,7 @@ class Rfc6962Tree implements MerkleTree {
 
 /** Build one tree for a batch; reuse it to produce every proof in one pass. */
 export function buildMerkleTree(eventHashes: readonly string[]): MerkleTree {
-  return new Rfc6962Tree(eventHashes);
+  return new MerkleTree(eventHashes);
 }
 
 export function merkleRoot(eventHashes: readonly string[]): string {

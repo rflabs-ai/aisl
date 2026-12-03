@@ -2304,11 +2304,17 @@ async function evidenceCommand(): Promise<void> {
       const checkpointPath = process.argv[5] ?? '';
       const outPath = process.argv[6] ?? join(ROOT, 'artifacts', 'evidence-inclusion.json');
       if (!bundlePath || !checkpointPath) return usage();
-      const parsed = JSON.parse(readFileSync(bundlePath, 'utf8')) as { events?: unknown };
-      if (!Array.isArray(parsed.events)) throw new Error('bundle JSON has no events array');
+      const parsed: unknown = JSON.parse(readFileSync(bundlePath, 'utf8'));
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new Error('bundle JSON is not an object');
+      }
+      const bundleEvents = (parsed as { events?: unknown }).events;
+      if (!Array.isArray(bundleEvents) || bundleEvents.some((event) => typeof event !== 'object' || event === null)) {
+        throw new Error('bundle JSON has no valid events array');
+      }
       const checkpoint = JSON.parse(readFileSync(checkpointPath, 'utf8')) as EvidenceCheckpoint;
-      const inclusion = createInclusionEvidence(parsed.events as SecurityEvent[], checkpoint);
-      const verified = verifyInclusionEvidence(inclusion, parsed.events as SecurityEvent[], {
+      const inclusion = createInclusionEvidence(bundleEvents as SecurityEvent[], checkpoint);
+      const verified = verifyInclusionEvidence(inclusion, bundleEvents as SecurityEvent[], {
         publicKeys: eventPublicKeys(),
       });
       if (!verified.valid) throw new Error(`inclusion evidence failed self-verification: ${verified.errors.join('; ')}`);
@@ -2334,8 +2340,11 @@ async function evidenceCommand(): Promise<void> {
       let checkpoint: EvidenceCheckpoint | undefined;
       let inclusion: EvidenceInclusion | undefined;
       if (checkpointPath) {
-        const parsed = JSON.parse(readFileSync(checkpointPath, 'utf8')) as { type?: unknown };
-        if (parsed.type === 'asl-evidence-inclusion') {
+        const parsed: unknown = JSON.parse(readFileSync(checkpointPath, 'utf8'));
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          throw new Error('checkpoint/inclusion file is not a JSON object');
+        }
+        if ((parsed as { type?: unknown }).type === 'asl-evidence-inclusion') {
           inclusion = parsed as EvidenceInclusion;
         } else {
           checkpoint = parsed as EvidenceCheckpoint;

@@ -65,8 +65,8 @@ TypeScript foundation on Node 24.18.0, ~18,800 lines of source across 65 modules
 `rest-anchors.ts`, `updates.ts`, `incident.ts`, `health.ts`, `anchors.ts`,
 `signature-suite.ts`, `signing-keys.ts`, `merkle.ts`,
 `retention.ts`, `adversarial.ts`, `policy-analysis.ts`, and
-`incident-store-pg.ts` are the latest additions), 961 tests
-(`tests/`, `security-tests/`; 939 pass, 22 Postgres-mode tests skip cleanly
+`incident-store-pg.ts` are the latest additions), 966 tests
+(`tests/`, `security-tests/`; 944 pass, 22 Postgres-mode tests skip cleanly
 without `DATABASE_URL`; the full Postgres run is recorded under "What was
 tested"), a 12-case attack
 corpus (`security-attacks/`), legitimate-task fixtures and a document corpus
@@ -463,9 +463,9 @@ Dev dependencies: `typescript`, `@types/node`.
 
 ## What was tested
 
-All 961 tests run without `DATABASE_URL` (939 green; 22 Postgres-mode tests
+All 966 tests run without `DATABASE_URL` (944 green; 22 Postgres-mode tests
 skip). On 2026-12-03 the Postgres suites ran live on a disposable Postgres 16
-container (serial, `--test-concurrency=1`): 975 tests, 974 pass, 0 fail, 1
+container (serial, `--test-concurrency=1`): 980 tests, 979 pass, 0 fail, 1
 environment skip (the pg_dump rehearsal needs `RESTORE_DATABASE_URL`).
 Coverage of the
 twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, M16, M17, M18, M19, H1, H10, H12, H13, H15, H2, H8, H11:
@@ -474,7 +474,7 @@ twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, 
 mint (2) | 4 tool cannot expand (2) | 5 expiry (2) | 6 attenuation (4) | 7
 decisions logged (2) | 8 tamper-evidence (5) | 9 tenant isolation (3) | 10
 network (3) | 11 secrets (2) | 12 fail closed (3) | **13 no unauthenticated
-principal (6)** | **M3 signatures/anchor/offline (21)** | **M18 signature suite (19)** | **M19 Merkle inclusion (28)** | **signing keys (6)** | **M4 authorization
+principal (6)** | **M3 signatures/anchor/offline (21)** | **M18 signature suite (19)** | **M19 Merkle inclusion (33)** | **signing keys (6)** | **M4 authorization
 lifecycle (13)** | **M5 hierarchical matching (19)** | **M6 audit query + export (29)**
 | **M7 policy testing framework (12)** | **M8 reliability layer + R1-R3 (26)**
 | **M9 guard follow-ups + drift closure (26)** | **M10 assurance-target gate (5)**

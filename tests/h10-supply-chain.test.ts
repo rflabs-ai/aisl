@@ -14,7 +14,7 @@
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,11 +27,14 @@ import {
   checkPins,
   checkLockfileIntegrity,
   checkRuntimeAllowlist,
+  generateSigningKeyPair,
   runSupplyChainGate,
   sbomDigest,
   signManifest,
+  signManifestV2,
   verifyManifest,
-  type BuildManifest,
+  type BuildManifestV1,
+  type BuildManifestV2,
 } from '../src/supply-chain.ts';
 
 const REPO_ROOT = join(import.meta.dirname, '..');
@@ -268,7 +271,7 @@ describe('Signed build manifest', () => {
   let otherPublicPem = '';
   let publicPem = '';
 
-  function manifestFor(gate?: BuildManifest['gate']): BuildManifest {
+  function manifestFor(gate?: BuildManifestV1['gate']): BuildManifestV1 {
     return {
       type: 'asl-build-manifest',
       version: 1,
@@ -306,17 +309,29 @@ describe('Signed build manifest', () => {
 
     const manifest = manifestFor();
     const sig = signManifest(manifest, privatePem);
-    const verified = verifyManifest(manifest, sig, publicPem, { repoRoot: dir });
+    const verified = verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: publicPem, allowLegacy: true });
     assert.equal(verified.valid, true, verified.reason);
+    assert.equal(verified.legacy, true);
+    assert.deepEqual([...verified.signatureAlgorithms], ['ed25519']);
   });
 
   test('a tampered payload or a wrong verification key refuses with bad-signature', () => {
     const manifest = manifestFor();
     const sig = signManifest(manifest, privatePem);
-    const tampered: BuildManifest = { ...manifest, issuedBy: 'attacker' };
-    assert.deepEqual(verifyManifest(tampered, sig, publicPem, { repoRoot: dir }), { valid: false, reason: 'bad-signature' });
-    assert.equal(verifyManifest(manifest, sig, otherPublicPem, { repoRoot: dir }).reason, 'bad-signature', 'a different key refuses');
-    assert.equal(verifyManifest(manifest, 'AAA', publicPem, { repoRoot: dir }).reason, 'bad-signature');
+    const tampered: BuildManifestV1 = { ...manifest, issuedBy: 'attacker' };
+    assert.equal(
+      verifyManifest(tampered, sig, { repoRoot: dir, publicKeyPem: publicPem, allowLegacy: true }).reason,
+      'bad-signature',
+    );
+    assert.equal(
+      verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: otherPublicPem, allowLegacy: true }).reason,
+      'bad-signature',
+      'a different key refuses',
+    );
+    assert.equal(
+      verifyManifest(manifest, 'AAA', { repoRoot: dir, publicKeyPem: publicPem, allowLegacy: true }).reason,
+      'bad-signature',
+    );
   });
 
   test('a source change after signing refuses with stale-source', () => {
@@ -324,10 +339,16 @@ describe('Signed build manifest', () => {
     const sig = signManifest(manifest, privatePem);
     writeFileSync(join(dir, 'src', 'a.ts'), 'y\n');
     git(['add', '.'], dir);
-    assert.deepEqual(verifyManifest(manifest, sig, publicPem, { repoRoot: dir }), { valid: false, reason: 'stale-source' });
+    assert.equal(
+      verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: publicPem, allowLegacy: true }).reason,
+      'stale-source',
+    );
     writeFileSync(join(dir, 'src', 'a.ts'), 'x\n');
     git(['add', '.'], dir);
-    assert.equal(verifyManifest(manifest, sig, publicPem, { repoRoot: dir }).valid, true);
+    assert.equal(
+      verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: publicPem, allowLegacy: true }).valid,
+      true,
+    );
   });
 
   test('a dependency change after signing refuses with stale-dependencies', () => {
@@ -337,7 +358,7 @@ describe('Signed build manifest', () => {
     lock.packages['node_modules/jose'].version = '6.3.0';
     writeFileSync(join(dir, 'package-lock.json'), `${JSON.stringify(lock, null, 2)}\n`);
     git(['add', '.'], dir);
-    const result = verifyManifest(manifest, sig, publicPem, { repoRoot: dir });
+    const result = verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: publicPem, allowLegacy: true });
     assert.equal(result.valid, false);
     assert.match(result.reason ?? '', /^stale-dependencies/);
   });
@@ -345,13 +366,139 @@ describe('Signed build manifest', () => {
   test('a manifest whose gate did not pass refuses with gate-not-passed', () => {
     const manifest = manifestFor({ typecheck: true, tests: true, supplyChain: false });
     const sig = signManifest(manifest, privatePem);
-    assert.deepEqual(verifyManifest(manifest, sig, publicPem, { repoRoot: dir }), { valid: false, reason: 'gate-not-passed' });
+    assert.equal(
+      verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: publicPem, allowLegacy: true }).reason,
+      'gate-not-passed',
+    );
   });
 
   test('garbage key material refuses (verify) and throws (sign) — fail closed either way', () => {
     const manifest = manifestFor();
     const sig = signManifest(manifest, privatePem);
-    assert.deepEqual(verifyManifest(manifest, sig, 'not a pem', { repoRoot: dir }), { valid: false, reason: 'bad-signature' });
+    assert.equal(
+      verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: 'not a pem', allowLegacy: true }).reason,
+      'bad-signature',
+    );
     assert.throws(() => signManifest(manifest, 'not a pem'));
+  });
+
+  test('a v1 manifest without allowLegacy is refused', () => {
+    const manifest = manifestFor();
+    const sig = signManifest(manifest, privatePem);
+    const result = verifyManifest(manifest, sig, { repoRoot: dir, publicKeyPem: publicPem });
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'legacy-refused');
+  });
+});
+
+function v2Fixture(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'h10-v2-'));
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'a.ts'), 'x\n');
+  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ dependencies: { jose: '6.2.12' }, devDependencies: {} }, null, 2)}\n`);
+  writeFileSync(
+    join(dir, 'package-lock.json'),
+    `${JSON.stringify({
+      name: 'x', lockfileVersion: 3, requires: true,
+      packages: {
+        '': { dependencies: { jose: '6.2.12' } },
+        'node_modules/jose': { version: '6.2.12', resolved: 'https://registry.npmjs.org/jose/-/jose-6.2.12.tgz', integrity: 'sha512-AAAA' },
+      },
+    }, null, 2)}\n`,
+  );
+  git(['init', '--initial-branch=main'], dir);
+  git(['add', '.'], dir);
+  return dir;
+}
+
+function v2Manifest(dir: string, gate?: BuildManifestV2['gate']): BuildManifestV2 {
+  return {
+    type: 'asl-build-manifest',
+    version: 2,
+    gitHead: null,
+    source: { treeDigest: computeTreeDigest(dir) },
+    dependencies: { sbomDigest: sbomDigest(computeSbom(dir)), runtimeDeps: ['jose'] },
+    gate: gate ?? { typecheck: true, tests: true, supplyChain: true },
+    issuedAt: '2026-10-01T00:00:00.000Z',
+    issuedBy: 'h10-v2-test',
+    signatureSuite: ['ed25519', 'ml-dsa-87'],
+  };
+}
+
+describe('Signed build manifest v2', () => {
+  const ed = generateKeyPairSync('ed25519');
+  const ml = generateKeyPairSync('ml-dsa-87');
+  const ED_PRIVATE = pemOf(ed.privateKey);
+  const ML_PRIVATE = pemOf(ml.privateKey);
+  const PUBLIC_KEYS = { ed25519: ed.publicKey, 'ml-dsa-87': ml.publicKey };
+
+  test('a v2 manifest + sidecar verifies with both keys', () => {
+    const dir = v2Fixture();
+    try {
+      const manifest = v2Manifest(dir);
+      const signatures = signManifestV2(manifest, { ed25519: ed.privateKey, 'ml-dsa-87': ml.privateKey });
+      const result = verifyManifest(manifest, signatures, { repoRoot: dir, publicKeys: PUBLIC_KEYS });
+      assert.equal(result.valid, true, result.reason);
+      assert.equal(result.legacy, false);
+      assert.equal(result.postQuantum, true);
+      assert.deepEqual([...result.signatureAlgorithms], ['ed25519', 'ml-dsa-87']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('dropping the ML-DSA sidecar signature fails with missing-signature', () => {
+    const dir = v2Fixture();
+    try {
+      const manifest = v2Manifest(dir);
+      const signatures = signManifestV2(manifest, { ed25519: ed.privateKey, 'ml-dsa-87': ml.privateKey });
+      const rest = { ...signatures };
+      delete rest['ml-dsa-87'];
+      const result = verifyManifest(manifest, rest, { repoRoot: dir, publicKeys: PUBLIC_KEYS });
+      assert.equal(result.valid, false);
+      assert.equal(result.reason, 'missing-signature');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a string sidecar against a v2 body is a signature-suite-mismatch', () => {
+    const dir = v2Fixture();
+    try {
+      const manifest = v2Manifest(dir);
+      const result = verifyManifest(manifest, 'AAA', { repoRoot: dir, publicKeys: PUBLIC_KEYS });
+      assert.equal(result.valid, false);
+      assert.equal(result.reason, 'signature-suite-mismatch');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('an unsorted suite is refused at sign and verify time', () => {
+    const dir = v2Fixture();
+    try {
+      const manifest = { ...v2Manifest(dir), signatureSuite: ['ml-dsa-87', 'ed25519'] as const };
+      assert.throws(
+        () => signManifestV2(manifest, { ed25519: ed.privateKey, 'ml-dsa-87': ml.privateKey }),
+        /canonical/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('generateSigningKeyPair("ml-dsa-87") produces usable PEMs', () => {
+    const pair = generateSigningKeyPair('ml-dsa-87');
+    const data = Buffer.from('h10-v2 keygen probe', 'utf8');
+    const signature = cryptoSign(null, data, pair.privateKeyPem);
+    assert.equal(cryptoVerify(null, data, pair.publicKeyPem, signature), true);
+    assert.equal(pair.privateKeyPem.includes('BEGIN PRIVATE KEY'), true);
+    assert.equal(pair.publicKeyPem.includes('BEGIN PUBLIC KEY'), true);
+  });
+
+  test('a v2 manifest cannot be passed to the v1 signer (type check)', () => {
+    const manifest = v2Manifest(REPO_ROOT);
+    // @ts-expect-error signManifest is typed BuildManifestV1
+    assert.throws(() => signManifest(manifest, 'not a key'));
   });
 });

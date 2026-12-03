@@ -28,10 +28,27 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { createHash, sign as cryptoSign, verify as cryptoVerify, generateKeyPairSync, type KeyObject } from 'node:crypto';
+import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+  type KeyObject,
+} from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalJson } from './domain.ts';
+import {
+  canonicalSuite,
+  requiredSignaturesFromEnv,
+  signSignatureMap,
+  verifySignatureMap,
+  type SignatureAlgorithm,
+  type SignatureMap,
+  type SignaturePrivateKeys,
+  type SignaturePublicKeys,
+} from './signature-suite.ts';
 
 export const SBOM_FORMAT = 'ASL-SBOM';
 export const SBOM_VERSION = 1;
@@ -308,7 +325,7 @@ export function computeTreeDigest(repoRoot: string): string {
   return `sha256-${createHash('sha256').update(canonicalJson(pairs)).digest('hex')}`;
 }
 
-export interface BuildManifest {
+export interface BuildManifestV1 {
   readonly type: 'asl-build-manifest';
   readonly version: 1;
   /** Recorded at sign time; informational. The tree digest is the binding. */
@@ -320,28 +337,93 @@ export interface BuildManifest {
   readonly issuedBy: string;
 }
 
-/** Ed25519 over the canonical manifest. A bad key throws — fail closed. */
-export function signManifest(manifest: BuildManifest, privateKeyPem: string): string {
+export interface BuildManifestV2 {
+  readonly type: 'asl-build-manifest';
+  readonly version: 2;
+  readonly gitHead: string | null;
+  readonly source: { readonly treeDigest: string };
+  readonly dependencies: { readonly sbomDigest: string; readonly runtimeDeps: readonly string[] };
+  readonly gate: { readonly typecheck: boolean; readonly tests: boolean; readonly supplyChain: boolean };
+  readonly issuedAt: string;
+  readonly issuedBy: string;
+  /** The suite is inside the signed body; the sidecar carries only signatures. */
+  readonly signatureSuite: readonly SignatureAlgorithm[];
+}
+
+export type BuildManifest = BuildManifestV1 | BuildManifestV2;
+
+/** Ed25519 over the canonical v1 manifest. A bad key throws — fail closed. */
+export function signManifest(manifest: BuildManifestV1, privateKeyPem: string): string {
   const data = Buffer.from(canonicalJson(manifest), 'utf8');
   return cryptoSign(null, data, privateKeyPem).toString('base64');
 }
 
+/**
+ * Sign a v2 manifest with every algorithm in its own `signatureSuite`. The
+ * suite must already be canonical: an unsorted artifact is refused at sign
+ * time, not just at verify time.
+ */
+export function signManifestV2(
+  manifest: BuildManifestV2,
+  keys: SignaturePrivateKeys,
+): SignatureMap {
+  const suite = canonicalSuite(manifest.signatureSuite);
+  if (manifest.signatureSuite.some((value, index) => value !== suite[index])) {
+    throw new Error('signature suite is not in canonical (sorted) order');
+  }
+  return signSignatureMap({ ...manifest }, keys);
+}
+
 export interface ManifestVerifyResult {
   readonly valid: boolean;
-  readonly reason?: 'not-a-build-manifest' | 'gate-not-passed' | 'bad-signature' | 'stale-source' | 'stale-dependencies';
+  readonly reason?:
+    | 'not-a-build-manifest'
+    | 'gate-not-passed'
+    | 'bad-signature'
+    | 'stale-source'
+    | 'stale-dependencies'
+    | 'signature-suite-mismatch'
+    | 'missing-public-key'
+    | 'legacy-refused'
+    | 'missing-signature';
+  readonly legacy: boolean;
+  readonly postQuantum: boolean;
+  readonly signatureAlgorithms: readonly SignatureAlgorithm[];
+}
+
+function manifestResult(
+  valid: boolean,
+  reason: ManifestVerifyResult['reason'] | undefined,
+  legacy = false,
+  postQuantum = false,
+  signatureAlgorithms: readonly SignatureAlgorithm[] = [],
+): ManifestVerifyResult {
+  return {
+    valid,
+    ...(reason !== undefined ? { reason } : {}),
+    legacy,
+    postQuantum,
+    signatureAlgorithms,
+  };
 }
 
 /**
  * Fail-closed verification: recomputes both digests from the live repo,
- * demands the recorded gate fields are true, and verifies the Ed25519
- * signature. Every refusal names its reason. The manifest arrives as
- * `unknown` — structure is verified here, not trusted from the caller.
+ * demands the recorded gate fields are true, and verifies every signature in
+ * the manifest's suite. v1 (Ed25519 only) requires explicit `allowLegacy`.
+ * Every refusal names its reason. The manifest arrives as `unknown` —
+ * structure is verified here, not trusted from the caller.
  */
 export function verifyManifest(
   rawManifest: unknown,
-  signature: string,
-  publicKeyPem: string,
-  opts: { repoRoot: string },
+  signature: SignatureMap | string,
+  opts: {
+    repoRoot: string;
+    publicKeyPem?: string;
+    publicKeys?: SignaturePublicKeys;
+    allowLegacy?: boolean;
+    required?: readonly SignatureAlgorithm[];
+  },
 ): ManifestVerifyResult {
   const manifest = rawManifest as
     | {
@@ -350,31 +432,81 @@ export function verifyManifest(
         gate?: { typecheck?: unknown; tests?: unknown; supplyChain?: unknown };
         source?: { treeDigest?: unknown };
         dependencies?: { sbomDigest?: unknown; runtimeDeps?: unknown };
+        signatureSuite?: unknown;
       }
     | null
     | undefined;
   if (
     typeof manifest !== 'object' || manifest === null
-    || manifest.type !== 'asl-build-manifest' || manifest.version !== 1
+    || manifest.type !== 'asl-build-manifest'
+    || (manifest.version !== 1 && manifest.version !== 2)
   ) {
-    return { valid: false, reason: 'not-a-build-manifest' };
+    return manifestResult(false, 'not-a-build-manifest');
   }
+  const version = manifest.version;
   const gate = manifest.gate ?? {};
   if (gate.typecheck !== true || gate.tests !== true || gate.supplyChain !== true) {
-    return { valid: false, reason: 'gate-not-passed' };
+    return manifestResult(false, 'gate-not-passed', version === 1, false, version === 1 ? ['ed25519'] : []);
   }
   if (typeof manifest.source?.treeDigest !== 'string' || typeof manifest.dependencies?.sbomDigest !== 'string') {
-    return { valid: false, reason: 'not-a-build-manifest' };
+    return manifestResult(false, 'not-a-build-manifest');
   }
-  const data = Buffer.from(canonicalJson(manifest), 'utf8');
-  const sig = Buffer.from(signature, 'base64');
-  let signatureValid: boolean;
-  try {
-    signatureValid = cryptoVerify(null, data, publicKeyPem, sig);
-  } catch {
-    return { valid: false, reason: 'bad-signature' };
+
+  const publicKeys: SignaturePublicKeys = { ...(opts.publicKeys ?? {}) };
+  if (opts.publicKeyPem !== undefined && opts.publicKeyPem !== '') {
+    try {
+      publicKeys.ed25519 = createPublicKey(opts.publicKeyPem);
+    } catch {
+      return manifestResult(false, 'bad-signature', version === 1, false, version === 1 ? ['ed25519'] : []);
+    }
   }
-  if (!signatureValid) return { valid: false, reason: 'bad-signature' };
+
+  if (version === 1) {
+    if (opts.allowLegacy !== true) {
+      return manifestResult(false, 'legacy-refused', true, false, ['ed25519']);
+    }
+    if (typeof signature !== 'string' || signature === '') {
+      return manifestResult(false, 'signature-suite-mismatch', true, false, ['ed25519']);
+    }
+    const publicKey = publicKeys.ed25519;
+    if (publicKey === undefined) return manifestResult(false, 'missing-public-key', true, false, ['ed25519']);
+    let verified = false;
+    try {
+      verified = cryptoVerify(null, Buffer.from(canonicalJson(manifest), 'utf8'), publicKey, Buffer.from(signature, 'base64'));
+    } catch {
+      verified = false;
+    }
+    if (!verified) return manifestResult(false, 'bad-signature', true, false, ['ed25519']);
+  } else if (version === 2) {
+    let suite: readonly SignatureAlgorithm[];
+    try {
+      suite = canonicalSuite(manifest.signatureSuite);
+    } catch {
+      return manifestResult(false, 'signature-suite-mismatch');
+    }
+    if (typeof signature === 'string') {
+      return manifestResult(false, 'signature-suite-mismatch', false, suite.includes('ml-dsa-87'), suite);
+    }
+    const required = opts.required ?? requiredSignaturesFromEnv();
+    const check = verifySignatureMap(
+      manifest as Record<string, unknown> & { signatureSuite: readonly SignatureAlgorithm[] },
+      signature,
+      publicKeys,
+      required,
+    );
+    if (!check.valid) {
+      const reason = check.errors.some((error) => error.startsWith('missing-public-key'))
+        ? 'missing-public-key'
+        : check.errors.some((error) => error.startsWith('signature-suite-mismatch'))
+          ? 'signature-suite-mismatch'
+          : check.errors.some((error) => error.startsWith('missing-signature'))
+            ? 'missing-signature'
+            : 'bad-signature';
+      return manifestResult(false, reason, false, check.postQuantum, suite);
+    }
+  } else {
+    return manifestResult(false, 'not-a-build-manifest');
+  }
 
   // Dependencies first: a lockfile change ALSO changes the tree digest, so
   // the more specific reason must win.
@@ -384,13 +516,21 @@ export function verifyManifest(
   const depsStale = manifest.dependencies.sbomDigest !== sbomDigest(sbom)
     || !Array.isArray(runtimeDeps)
     || canonicalJson(runtimeDeps.map(String).sort()) !== canonicalJson(expectedDeps);
-  if (depsStale) return { valid: false, reason: 'stale-dependencies' };
-
-  if (manifest.source.treeDigest !== computeTreeDigest(opts.repoRoot)) {
-    return { valid: false, reason: 'stale-source' };
+  if (depsStale) {
+    return manifestResult(false, 'stale-dependencies', version === 1, version === 2 && manifest.signatureSuite !== undefined
+      ? canonicalSuite(manifest.signatureSuite).includes('ml-dsa-87')
+      : false, version === 1 ? ['ed25519'] : []);
   }
 
-  return { valid: true };
+  if (manifest.source.treeDigest !== computeTreeDigest(opts.repoRoot)) {
+    return manifestResult(false, 'stale-source', version === 1, version === 2 && manifest.signatureSuite !== undefined
+      ? canonicalSuite(manifest.signatureSuite).includes('ml-dsa-87')
+      : false, version === 1 ? ['ed25519'] : []);
+  }
+
+  if (version === 1) return manifestResult(true, undefined, true, false, ['ed25519']);
+  const suite = canonicalSuite(manifest.signatureSuite);
+  return manifestResult(true, undefined, false, suite.includes('ml-dsa-87'), suite);
 }
 
 function directProdNamesFromSbom(sbom: AslSbom): readonly string[] {
@@ -423,8 +563,12 @@ function npmCliPath(): string {
 }
 
 /** Dev keygen for `build keygen`: paths only — never key material to stdout. */
-export function generateSigningKeyPair(): { privateKeyPem: string; publicKeyPem: string } {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+export function generateSigningKeyPair(
+  algorithm: SignatureAlgorithm = 'ed25519',
+): { privateKeyPem: string; publicKeyPem: string } {
+  const { privateKey, publicKey } = algorithm === 'ed25519'
+    ? generateKeyPairSync('ed25519')
+    : generateKeyPairSync('ml-dsa-87');
   const pem = (key: KeyObject, type: 'pkcs8' | 'spki'): string => {
     const exported = key.export({ type, format: 'pem' });
     return typeof exported === 'string' ? exported : exported.toString('utf8');

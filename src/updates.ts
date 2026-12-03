@@ -34,7 +34,7 @@ import { sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { canonicalJson } from './domain.ts';
-import { verifyManifest, type BuildManifest } from './supply-chain.ts';
+import { verifyManifest, type BuildManifestV1 } from './supply-chain.ts';
 
 export type UpdateRefusal =
   | 'not-an-update'
@@ -60,7 +60,7 @@ export interface UpdateDescriptor {
   /** Ascending rollout percentages; the first entry is the canary. */
   readonly stages: readonly number[];
   /** The H10 build manifest of the release this descriptor carries. */
-  readonly manifest: BuildManifest;
+  readonly manifest: BuildManifestV1;
   /** H10 Ed25519 signature over `manifest` — verified against the live tree. */
   readonly manifestSignature: string;
   readonly issuedAt: string;
@@ -198,8 +198,10 @@ export function verifyUpdate(
   const structure = descriptorStructure(raw);
   if (structure.descriptor === undefined) return { valid: false, reason: structure.reason ?? 'not-an-update' };
   const descriptor = structure.descriptor;
-  const manifestResult = verifyManifest(descriptor.manifest, descriptor.manifestSignature, opts.publicKeyPem, {
+  const manifestResult = verifyManifest(descriptor.manifest, descriptor.manifestSignature, {
     repoRoot: opts.repoRoot,
+    publicKeyPem: opts.publicKeyPem,
+    allowLegacy: true,
   });
   if (!manifestResult.valid) {
     return { valid: false, reason: 'manifest-rejected', detail: manifestResult.reason };

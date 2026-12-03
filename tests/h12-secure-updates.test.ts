@@ -24,7 +24,7 @@ import {
   computeTreeDigest,
   sbomDigest,
   signManifest,
-  type BuildManifest,
+  type BuildManifestV1,
 } from '../src/supply-chain.ts';
 import {
   applyUpdate,
@@ -72,7 +72,7 @@ function fixtureRepo(): string {
   return dir;
 }
 
-function manifestFor(dir: string, gate?: BuildManifest['gate']): BuildManifest {
+function manifestFor(dir: string, gate?: BuildManifestV1['gate']): BuildManifestV1 {
   const sbom = computeSbom(dir);
   return {
     type: 'asl-build-manifest',
@@ -88,7 +88,7 @@ function manifestFor(dir: string, gate?: BuildManifest['gate']): BuildManifest {
 
 function descriptorFor(
   dir: string,
-  opts: { releaseVersion?: number; stages?: number[]; channel?: string; gate?: BuildManifest['gate'] } = {},
+  opts: { releaseVersion?: number; stages?: number[]; channel?: string; gate?: BuildManifestV1['gate'] } = {},
 ): { descriptor: UpdateDescriptor; manifestSig: string } {
   const manifest = manifestFor(dir, opts.gate);
   const manifestSig = signManifest(manifest, PRIVATE_PEM);

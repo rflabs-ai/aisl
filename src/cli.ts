@@ -8,7 +8,7 @@
  * Run: node src/cli.ts demo
  */
 
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -52,7 +52,7 @@ import {
   type SecurityEvent,
   type EventStore,
 } from './events.ts';
-import { eventPublicKeys } from './signing-keys.ts';
+import { buildSigningKeys, eventPublicKeys } from './signing-keys.ts';
 import { diffDecisions, goldenHash, loadFixtures, loadGolden, simulate, verifyGolden, type Scenario } from './policy-testing.ts';
 import { analyzePolicy, formatFindings } from './policy-analysis.ts';
 import { evaluateMutants, mutateRules, summarize } from './mutation.ts';
@@ -73,8 +73,10 @@ import {
   runSupplyChainGate,
   sbomDigest,
   signManifest,
+  signManifestV2,
   verifyManifest,
   type BuildManifest,
+  type BuildManifestV2,
 } from './supply-chain.ts';
 import {
   applyUpdate,
@@ -108,6 +110,8 @@ import {
   assertSuitePolicy,
   requiredSignaturesFromEnv,
   signatureSuiteFromEnv,
+  type SignatureAlgorithm,
+  type SignatureMap,
   type SignaturePrivateKeys,
   type SignaturePublicKeys,
 } from './signature-suite.ts';
@@ -680,20 +684,45 @@ async function demo(): Promise<void> {
     console.log(`         drift: added=${h10Gate.drift.added.join(',')} removed=${h10Gate.drift.removed.join(',')} changed=${h10Gate.drift.versionChanged.join(',')}`);
   }
   const manifestPath = join(ROOT, 'artifacts', 'build-manifest.json');
-  const sigPath = join(ROOT, 'artifacts', 'build-manifest.sig');
+  const legacySigPath = join(ROOT, 'artifacts', 'build-manifest.sig');
+  const v2SigPath = join(ROOT, 'artifacts', 'build-manifest.sig.json');
   const pubKey = process.env.BUILD_SIGNING_PUBLIC_PEM;
-  if (!existsSync(manifestPath) || !existsSync(sigPath)) {
+  const mlDsaPubKey = process.env.BUILD_SIGNING_MLDSA_PUBLIC_PEM;
+  if (!existsSync(manifestPath)) {
     line('build manifest', 'NOT ISSUED', 'no release manifest yet — sign at release: npm run build:sign');
-  } else if (pubKey === undefined) {
-    line('build manifest', 'UNVERIFIED', 'manifest present but BUILD_SIGNING_PUBLIC_PEM is not set');
   } else {
-    const verifyResult = verifyManifest(
-      JSON.parse(readFileSync(manifestPath, 'utf8')),
-      readFileSync(sigPath, 'utf8').trim(),
-      pubKey,
-      { repoRoot: ROOT },
-    );
-    line('build manifest verify', verifyResult.valid ? 'VERIFIED' : 'REFUSED', verifyResult.reason ?? `source=${verifyManifestSourceDigest(manifestPath)}`);
+    let issued: { version?: unknown } | null = null;
+    try {
+      issued = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version?: unknown };
+    } catch {
+      issued = null;
+    }
+    const version = issued?.version;
+    const sigPath = version === 2 ? v2SigPath : legacySigPath;
+    if ((version !== 1 && version !== 2) || !existsSync(sigPath)) {
+      line('build manifest', 'NOT ISSUED', 'no sidecar for this manifest version — sign at release: npm run build:sign');
+    } else if (version === 2 && (pubKey === undefined || mlDsaPubKey === undefined)) {
+      line('build manifest', 'UNVERIFIED', 'manifest present but BUILD_SIGNING_PUBLIC_PEM + BUILD_SIGNING_MLDSA_PUBLIC_PEM are not both set');
+    } else if (version === 1 && pubKey === undefined) {
+      line('build manifest', 'UNVERIFIED', 'manifest present but BUILD_SIGNING_PUBLIC_PEM is not set');
+    } else {
+      const publicKeys: SignaturePublicKeys = {};
+      if (pubKey !== undefined) publicKeys.ed25519 = createPublicKey(pubKey);
+      if (mlDsaPubKey !== undefined) publicKeys['ml-dsa-87'] = createPublicKey(mlDsaPubKey);
+      const signature: SignatureMap | string = version === 2
+        ? ((JSON.parse(readFileSync(sigPath, 'utf8')) as { signatures: SignatureMap }).signatures)
+        : readFileSync(sigPath, 'utf8').trim();
+      const verifyResult = verifyManifest(
+        issued,
+        signature,
+        { repoRoot: ROOT, publicKeys, allowLegacy: version === 1 },
+      );
+      line(
+        'build manifest verify',
+        verifyResult.valid ? 'VERIFIED' : 'REFUSED',
+        verifyResult.reason ?? (verifyResult.legacy ? 'LEGACY Ed25519-only' : `suite ${verifyResult.signatureAlgorithms.join('+')}, source=${verifyManifestSourceDigest(manifestPath)}`),
+      );
+    }
   }
   if (!h10Gate.ok) process.exitCode = 1;
 
@@ -1341,12 +1370,26 @@ async function buildCommand(): Promise<void> {
 
   if (sub === 'keygen') {
     const keysDir = join(ROOT, '.build-keys');
-    const privatePath = join(keysDir, 'build-signing-private.pem');
-    if (existsSync(privatePath) && !process.argv.includes('--force')) {
-      console.error('refusing to overwrite an existing build signing key; pass --force to rotate');
+    const algorithmIndex = process.argv.indexOf('--algorithm');
+    const algorithmArg = algorithmIndex >= 0 ? process.argv[algorithmIndex + 1] : undefined;
+    const all = process.argv.includes('--all');
+    const force = process.argv.includes('--force');
+    if (algorithmArg !== undefined && algorithmArg !== 'ed25519' && algorithmArg !== 'ml-dsa-87') {
+      console.error('  --algorithm must be ed25519 or ml-dsa-87 (omit it to write both pairs).');
       process.exitCode = 1;
       return;
     }
+    if (all && algorithmArg !== undefined) {
+      console.error('  --all and --algorithm are mutually exclusive.');
+      process.exitCode = 1;
+      return;
+    }
+    const selected: SignatureAlgorithm[] = algorithmArg !== undefined
+      ? [algorithmArg as SignatureAlgorithm]
+      : ['ed25519', 'ml-dsa-87'];
+    const fileNames = (algorithm: SignatureAlgorithm): readonly string[] => algorithm === 'ed25519'
+      ? ['build-signing-private.pem', 'build-signing-public.pem']
+      : ['build-signing-mldsa-private.pem', 'build-signing-mldsa-public.pem'];
     try {
       execFileSync('git', ['ls-files', '--error-unmatch', '.build-keys'], { cwd: ROOT, stdio: 'ignore' });
       console.error('refusing: .build-keys is tracked by git; untrack it before generating keys');
@@ -1355,13 +1398,53 @@ async function buildCommand(): Promise<void> {
     } catch {
       // Not tracked, proceed.
     }
-    const { privateKeyPem, publicKeyPem } = generateSigningKeyPair();
+    const existing = selected.flatMap(fileNames).filter((name) => existsSync(join(keysDir, name)));
+    if (existing.length > 0 && !force) {
+      console.error(`refusing to overwrite existing key files: ${existing.join(', ')} — pass --force (or --algorithm <pair> --force) to rotate`);
+      process.exitCode = 1;
+      return;
+    }
     mkdirSync(keysDir, { recursive: true });
-    writeFileSync(join(keysDir, 'build-signing-private.pem'), privateKeyPem);
-    writeFileSync(join(keysDir, 'build-signing-public.pem'), publicKeyPem);
-    console.log('build signing keypair generated (gitignored):');
+    const planned = selected.map((algorithm) => ({
+      algorithm,
+      ...generateSigningKeyPair(algorithm),
+    }));
+    const staged: Array<{ name: string; tmp: string; target: string }> = [];
+    try {
+      for (const pair of planned) {
+        const files = fileNames(pair.algorithm);
+        const contents = [pair.privateKeyPem, pair.publicKeyPem];
+        files.forEach((name, index) => {
+          const target = join(keysDir, name);
+          const tmp = `${target}.tmp`;
+          writeFileSync(tmp, contents[index]!);
+          staged.push({ name, tmp, target });
+        });
+      }
+    } catch (err) {
+      for (const file of staged) rmSync(file.tmp, { force: true });
+      console.error(`  keygen failed before replacing anything: ${(err as Error).message}`);
+      process.exitCode = 1;
+      return;
+    }
+    const replaced: string[] = [];
+    for (const file of staged) {
+      try {
+        renameSync(file.tmp, file.target);
+        replaced.push(file.name);
+      } catch (err) {
+        console.error(`  keygen failed while replacing ${file.name}: ${(err as Error).message}`);
+        console.error(`  already replaced (old files were not deleted): ${replaced.join(', ') || '(none)'}`);
+        console.error(`  staged but not renamed: ${staged.filter((s) => !replaced.includes(s.name)).map((s) => s.name).join(', ')}`);
+        process.exitCode = 1;
+        return;
+      }
+    }
+    console.log('build signing keys generated (gitignored):');
     console.log(`  private: ${join(keysDir, 'build-signing-private.pem')} -> set BUILD_SIGNING_PRIVATE_PEM (never commit, never print)`);
     console.log(`  public:  ${join(keysDir, 'build-signing-public.pem')} -> set BUILD_SIGNING_PUBLIC_PEM for verification`);
+    console.log(`  mldsa private: ${join(keysDir, 'build-signing-mldsa-private.pem')} -> set BUILD_SIGNING_MLDSA_PRIVATE_PEM`);
+    console.log(`  mldsa public:  ${join(keysDir, 'build-signing-mldsa-public.pem')} -> set BUILD_SIGNING_MLDSA_PUBLIC_PEM`);
     return;
   }
 
@@ -1376,16 +1459,21 @@ async function buildCommand(): Promise<void> {
       process.exitCode = 1;
       return;
     }
-    const privateKey = process.env.BUILD_SIGNING_PRIVATE_PEM;
-    if (privateKey === undefined) {
-      console.error('  BUILD_SIGNING_PRIVATE_PEM is not set — refusing to sign (fail closed).');
+    const suite = signatureSuiteFromEnv();
+    const keys = buildSigningKeys();
+    const missing = suite.filter((algorithm) => keys.private[algorithm] === undefined);
+    if (missing.length > 0) {
+      const names = missing
+        .map((algorithm) => algorithm === 'ed25519' ? 'BUILD_SIGNING_PRIVATE_PEM' : 'BUILD_SIGNING_MLDSA_PRIVATE_PEM')
+        .join(', ');
+      console.error(`  ${names} is not set — refusing to sign a v2 manifest with suite ${suite.join('+')} (fail closed).`);
       console.error('  Dev keys: npm run build:keygen (see DEPLOYMENT.md for the release key ceremony).');
       process.exitCode = 1;
       return;
     }
-    const manifest: BuildManifest = {
+    const manifest: BuildManifestV2 = {
       type: 'asl-build-manifest',
-      version: 1,
+      version: 2,
       gitHead: gitHead(ROOT),
       source: { treeDigest: computeTreeDigest(ROOT) },
       dependencies: {
@@ -1395,34 +1483,92 @@ async function buildCommand(): Promise<void> {
       gate: { typecheck: true, tests: true, supplyChain: true },
       issuedAt: new Date().toISOString(),
       issuedBy: process.env.BUILD_SIGNING_IDENTITY ?? 'unidentified-operator',
+      signatureSuite: suite,
     };
-    const signature = signManifest(manifest, privateKey);
+    const signatures = signManifestV2(manifest, keys.private);
     mkdirSync(artifactsDir, { recursive: true });
     writeFileSync(join(artifactsDir, 'build-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-    writeFileSync(join(artifactsDir, 'build-manifest.sig'), `${signature}\n`);
-    line('build manifest signed', 'SIGNED', `tree=${manifest.source.treeDigest.slice(0, 19)}... sbom=${manifest.dependencies.sbomDigest.slice(0, 19)}...`);
+    writeFileSync(join(artifactsDir, 'build-manifest.sig.json'), `${JSON.stringify({ signatures }, null, 2)}\n`);
+    line('build manifest signed', 'SIGNED', `suite ${suite.join('+')} tree=${manifest.source.treeDigest.slice(0, 19)}... sbom=${manifest.dependencies.sbomDigest.slice(0, 19)}...`);
     console.log('  verify before start: npm run build:verify');
     return;
   }
 
   if (sub === 'verify') {
     const manifestPath = join(artifactsDir, 'build-manifest.json');
-    const sigPath = join(artifactsDir, 'build-manifest.sig');
-    const publicKey = process.env.BUILD_SIGNING_PUBLIC_PEM;
-    if (!existsSync(manifestPath) || !existsSync(sigPath)) {
+    const allowLegacy = process.argv.includes('--allow-legacy');
+    if (!existsSync(manifestPath)) {
       console.error(`  build manifest not issued (${manifestPath}) — refusing (fail closed).`);
       process.exitCode = 1;
       return;
     }
-    if (publicKey === undefined) {
+    let manifestJson: unknown;
+    try {
+      manifestJson = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    } catch (err) {
+      console.error(`  build manifest unreadable: ${(err as Error).message} — refusing (fail closed).`);
+      process.exitCode = 1;
+      return;
+    }
+    const version = (manifestJson as { version?: unknown } | null)?.version;
+    if (version !== 1 && version !== 2) {
+      console.error(`  unsupported build manifest version ${String(version)} — refusing (fail closed).`);
+      process.exitCode = 1;
+      return;
+    }
+    const sigPath = version === 2
+      ? join(artifactsDir, 'build-manifest.sig.json')
+      : join(artifactsDir, 'build-manifest.sig');
+    if (!existsSync(sigPath)) {
+      console.error(`  sidecar ${sigPath} is not issued for a v${version} manifest — refusing (no fallback).`);
+      process.exitCode = 1;
+      return;
+    }
+    let signature: SignatureMap | string;
+    try {
+      const raw = readFileSync(sigPath, 'utf8');
+      if (version === 2) {
+        const parsed = JSON.parse(raw) as { signatures?: unknown };
+        if (typeof parsed.signatures !== 'object' || parsed.signatures === null) {
+          console.error('  build-manifest.sig.json has no signatures object — refusing (no fallback to .sig).');
+          process.exitCode = 1;
+          return;
+        }
+        signature = parsed.signatures as SignatureMap;
+      } else {
+        signature = raw.trim();
+      }
+    } catch (err) {
+      console.error(`  sidecar unreadable: ${(err as Error).message} — refusing (no fallback).`);
+      process.exitCode = 1;
+      return;
+    }
+    const publicKeys: SignaturePublicKeys = {};
+    try {
+      if (process.env.BUILD_SIGNING_PUBLIC_PEM !== undefined) {
+        publicKeys.ed25519 = createPublicKey(process.env.BUILD_SIGNING_PUBLIC_PEM);
+      }
+      if (process.env.BUILD_SIGNING_MLDSA_PUBLIC_PEM !== undefined) {
+        publicKeys['ml-dsa-87'] = createPublicKey(process.env.BUILD_SIGNING_MLDSA_PUBLIC_PEM);
+      }
+    } catch (err) {
+      console.error(`  build public key unreadable: ${(err as Error).message} — refusing (fail closed).`);
+      process.exitCode = 1;
+      return;
+    }
+    if (version === 2 && (publicKeys.ed25519 === undefined || publicKeys['ml-dsa-87'] === undefined)) {
+      console.error('  BUILD_SIGNING_PUBLIC_PEM and BUILD_SIGNING_MLDSA_PUBLIC_PEM are both required for a v2 manifest — refusing (fail closed).');
+      process.exitCode = 1;
+      return;
+    }
+    if (version === 1 && publicKeys.ed25519 === undefined) {
       console.error('  BUILD_SIGNING_PUBLIC_PEM is not set — refusing to verify (fail closed).');
       process.exitCode = 1;
       return;
     }
-    const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
-    const result = verifyManifest(manifest, readFileSync(sigPath, 'utf8').trim(), publicKey, { repoRoot: ROOT });
+    const result = verifyManifest(manifestJson, signature, { repoRoot: ROOT, publicKeys, allowLegacy });
     if (result.valid) {
-      console.log('  build manifest VERIFIED');
+      console.log(`  build manifest VERIFIED (${result.legacy ? 'LEGACY Ed25519-only' : `suite ${result.signatureAlgorithms.join('+')}, post-quantum: ${result.postQuantum ? 'yes' : 'no'}`})`);
       return;
     }
     console.error(`  build manifest REFUSED: ${result.reason} — this artifact does not match the signed release state.`);
@@ -1513,7 +1659,7 @@ async function updateCommand(): Promise<void> {
     // Refuse to wrap a manifest that does not match the live tree at sign time.
     const publicPem = createPublicKey(privateKey).export({ type: 'spki', format: 'pem' });
     const pubPemStr = typeof publicPem === 'string' ? publicPem : publicPem.toString('utf8');
-    const manifestCheck = verifyManifest(manifest, manifestSignature, pubPemStr, { repoRoot: ROOT });
+    const manifestCheck = verifyManifest(manifest, manifestSignature, { repoRoot: ROOT, publicKeyPem: pubPemStr, allowLegacy: true });
     if (!manifestCheck.valid) {
       console.error(`  build manifest refused (${manifestCheck.reason}) — re-run npm run build:sign before issuing an update.`);
       process.exitCode = 1;

@@ -29,6 +29,16 @@ import {
 // would keep a load edge back to anchors.ts and close a cycle (H13 lesson).
 import type { AnchorPoint, AnchorSink } from './anchors.ts';
 import { eventPublicKeys, eventSigningKeys } from './signing-keys.ts';
+import {
+  canonicalSuite,
+  requiredSignaturesFromEnv,
+  signSignatureMap,
+  signatureSuiteFromEnv,
+  verifySignatureMap,
+  type SignatureAlgorithm,
+  type SignaturePrivateKeys,
+  type SignaturePublicKeys,
+} from './signature-suite.ts';
 
 export type EventResult = 'success' | 'denied' | 'error';
 
@@ -229,21 +239,51 @@ export function verifyChain(
 }
 
 /** Portable evidence bundle for offline verification, from a full event list. */
-export function bundleFromEvents(events: readonly SecurityEvent[]): string {
-  return canonicalJson({
-    algorithm: 'sha256-chain-ed25519-v1',
-    genesis: GENESIS_HASH,
-    // Normalize each event through the same body used for hashing and signing.
-    // canonicalJson turns `undefined` into `null`, while eventBody drops
-    // undefined metadata keys through the JSON round trip; exporting the raw
-    // event made the bundle hash differently from the signed event (seq 27).
-    events: events.map((e) => ({
-      ...eventBody(e),
-      eventHash: e.eventHash,
-      signature: e.signature,
-    })),
+export function bundleFromEvents(
+  events: readonly SecurityEvent[],
+  options: {
+    version?: 1 | 2;
+    suite?: readonly SignatureAlgorithm[];
+    privateKeys?: SignaturePrivateKeys;
+    allowEphemeral?: boolean;
+  } = {},
+): string {
+  const version = options.version ?? 2;
+  if (version === 1) {
+    return canonicalJson({
+      algorithm: 'sha256-chain-ed25519-v1',
+      genesis: GENESIS_HASH,
+      // Normalize each event through the same body used for hashing and signing.
+      // canonicalJson turns `undefined` into `null`, while eventBody drops
+      // undefined metadata keys through the JSON round trip; exporting the raw
+      // event made the bundle hash differently from the signed event (seq 27).
+      events: bundleEventBodies(events),
+      head: events.at(-1)?.eventHash ?? GENESIS_HASH,
+    });
+  }
+
+  const suite = options.suite !== undefined ? canonicalSuite(options.suite) : signatureSuiteFromEnv();
+  const privateKeys = options.privateKeys
+    ?? eventSigningKeys({ allowEphemeral: options.allowEphemeral ?? false }).private;
+  const body: Record<string, unknown> & { signatureSuite: readonly SignatureAlgorithm[] } = {
+    algorithm: 'sha256-chain-v2',
+    // A slice export can start above seq 0: its first event's predecessor is
+    // the true genesis of that slice, not the zero hash.
+    genesis: events[0]?.previousEventHash ?? GENESIS_HASH,
+    events: bundleEventBodies(events),
     head: events.at(-1)?.eventHash ?? GENESIS_HASH,
-  });
+    signatureSuite: suite,
+  };
+  const signatures = signSignatureMap(body, privateKeys);
+  return canonicalJson({ ...body, signatures });
+}
+
+function bundleEventBodies(events: readonly SecurityEvent[]): readonly Record<string, unknown>[] {
+  return events.map((e) => ({
+    ...eventBody(e),
+    eventHash: e.eventHash,
+    signature: e.signature,
+  }));
 }
 
 /**
@@ -608,51 +648,199 @@ export interface VerificationResult {
   readonly errors: readonly string[];
   /** H11: timestamp regressions across the verified slice (reported, not fatal). */
   readonly timestampAnomalies: readonly TimestampAnomaly[];
+  /** True for a v1 artifact (Ed25519 only); never silently true for v2. */
+  readonly legacy: boolean;
+  /** True when the artifact suite includes ml-dsa-87. */
+  readonly postQuantum: boolean;
+  /** The algorithms the artifact claims; [] when the artifact is unreadable. */
+  readonly signatureAlgorithms: readonly SignatureAlgorithm[];
+}
+
+interface ParsedBundle {
+  algorithm?: unknown;
+  genesis?: string;
+  previousHead?: string | null;
+  events?: SecurityEvent[];
+  head?: string;
+  signatureSuite?: unknown;
+  signatures?: unknown;
+}
+
+function verificationResult(init: {
+  eventCount: number;
+  errors?: readonly string[];
+  valid?: boolean;
+  signatureValid?: boolean;
+  anchorMatch?: boolean;
+  timestampAnomalies?: readonly TimestampAnomaly[];
+  legacy?: boolean;
+  postQuantum?: boolean;
+  signatureAlgorithms?: readonly SignatureAlgorithm[];
+}): VerificationResult {
+  return {
+    valid: init.valid ?? false,
+    eventCount: init.eventCount,
+    signatureValid: init.signatureValid ?? false,
+    anchorMatch: init.anchorMatch ?? false,
+    errors: init.errors ?? [],
+    timestampAnomalies: init.timestampAnomalies ?? [],
+    legacy: init.legacy ?? false,
+    postQuantum: init.postQuantum ?? false,
+    signatureAlgorithms: init.signatureAlgorithms ?? [],
+  };
 }
 
 /**
  * Offline verifier. Operates entirely on an exported bundle + optional anchor
- * content + optional public key. No database access.
+ * content + optional public keys. No database access.
+ *
+ * Strict by default: a v2 bundle verifies its full signature suite AND every
+ * per-event Ed25519 signature. A v1 bundle (or a raw event array/AuditExport)
+ * is refused unless the caller passes `allowLegacy: true` and an Ed25519 key.
+ * A missing key is a refusal, never "valid, unchecked".
  */
 export function verifyBundle(
   bundleJson: string | AuditExport | readonly SecurityEvent[],
-  options: { anchorContent?: string; publicKey?: KeyObject } = {},
+  options: {
+    anchorContent?: string;
+    publicKey?: KeyObject;
+    publicKeys?: SignaturePublicKeys;
+    allowLegacy?: boolean;
+    required?: readonly SignatureAlgorithm[];
+  } = {},
 ): VerificationResult {
-  const errors: string[] = [];
-  let parsed: { algorithm?: string; genesis?: string; previousHead?: string | null; events?: SecurityEvent[]; head?: string };
+  const allowLegacy = options.allowLegacy === true;
+  const required = options.required ?? requiredSignaturesFromEnv();
+  const publicKeys: SignaturePublicKeys = { ...(options.publicKeys ?? {}) };
+  if (options.publicKey !== undefined) publicKeys.ed25519 = options.publicKey;
+
+  let parsed: ParsedBundle;
+  let legacyInput = false;
   if (typeof bundleJson === 'string') {
     try {
-      parsed = JSON.parse(bundleJson) as typeof parsed;
+      parsed = JSON.parse(bundleJson) as ParsedBundle;
     } catch (e) {
-      return { valid: false, eventCount: 0, signatureValid: false, anchorMatch: false, errors: [`bundle is not valid JSON: ${(e as Error).message}`], timestampAnomalies: [] };
+      return verificationResult({
+        eventCount: 0,
+        errors: [`bundle is not valid JSON: ${(e as Error).message}`],
+      });
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return verificationResult({
+        eventCount: 0,
+        errors: ['unknown-bundle-algorithm: the bundle is not a JSON object'],
+      });
     }
   } else if (Array.isArray(bundleJson)) {
+    legacyInput = true;
+    const events = bundleJson as readonly SecurityEvent[];
     parsed = {
-      events: bundleJson as SecurityEvent[],
-      genesis: bundleJson[0]?.previousEventHash ?? GENESIS_HASH,
-      head: bundleJson.at(-1)?.eventHash,
+      events: [...events],
+      genesis: events[0]?.previousEventHash ?? GENESIS_HASH,
+      head: events.at(-1)?.eventHash,
     };
   } else {
-    const exp = bundleJson as AuditExport;
+    legacyInput = true;
+    const exported = bundleJson as AuditExport;
     parsed = {
-      events: exp.events as SecurityEvent[],
-      genesis: exp.previousHead ?? GENESIS_HASH,
-      head: exp.head,
+      events: exported.events as SecurityEvent[],
+      genesis: exported.previousHead ?? GENESIS_HASH,
+      head: exported.head,
     };
   }
+
+  let kind: 'v1' | 'v2';
+  if (legacyInput) {
+    kind = 'v1';
+  } else if (parsed.algorithm === 'sha256-chain-v2') {
+    kind = 'v2';
+  } else if (parsed.algorithm === 'sha256-chain-ed25519-v1') {
+    kind = 'v1';
+  } else {
+    return verificationResult({
+      eventCount: parsed.events?.length ?? 0,
+      errors: [`unknown-bundle-algorithm: ${typeof parsed.algorithm === 'string' ? parsed.algorithm : '(missing)'}`],
+    });
+  }
+
+  let suite: readonly SignatureAlgorithm[] = [];
+  if (kind === 'v2') {
+    try {
+      suite = canonicalSuite(parsed.signatureSuite);
+    } catch {
+      suite = [];
+    }
+  } else {
+    suite = ['ed25519'];
+  }
+  const postQuantum = suite.includes('ml-dsa-87');
+  const legacy = kind === 'v1';
+
+  if (kind === 'v1' && !allowLegacy) {
+    return verificationResult({
+      eventCount: parsed.events?.length ?? 0,
+      errors: ['legacy-refused: a v1 artifact (Ed25519 only) requires allowLegacy: true'],
+      legacy: true,
+      signatureAlgorithms: ['ed25519'],
+    });
+  }
+
   const events = parsed.events ?? [];
   if (events.length === 0) {
-    return { valid: false, eventCount: 0, signatureValid: false, anchorMatch: false, errors: ['bundle contains no events'], timestampAnomalies: [] };
+    return verificationResult({
+      eventCount: 0,
+      errors: ['bundle contains no events'],
+      legacy,
+      postQuantum,
+      signatureAlgorithms: suite,
+    });
   }
   const timestampAnomalies = collectTimestampAnomalies(events);
 
-  let prev = parsed.genesis ?? (parsed.previousHead !== undefined && parsed.previousHead !== null ? parsed.previousHead : GENESIS_HASH);
+  if (publicKeys.ed25519 === undefined) {
+    return verificationResult({
+      eventCount: events.length,
+      errors: ['missing-public-key: ed25519 (per-event signatures remain Ed25519)'],
+      timestampAnomalies,
+      legacy,
+      postQuantum,
+      signatureAlgorithms: suite,
+    });
+  }
+
+  const errors: string[] = [];
   let signatureValid = true;
-  let signatureChecked = options.publicKey !== undefined;
+  if (kind === 'v2') {
+    const bundleCheck = verifySignatureMap(
+      {
+        algorithm: parsed.algorithm,
+        genesis: parsed.genesis,
+        events: bundleEventBodies(events),
+        head: parsed.head,
+        signatureSuite: parsed.signatureSuite as readonly SignatureAlgorithm[],
+      },
+      parsed.signatures,
+      publicKeys,
+      required,
+    );
+    signatureValid = bundleCheck.valid;
+    errors.push(...bundleCheck.errors);
+  }
+
+  let prev = parsed.genesis
+    ?? (parsed.previousHead !== undefined && parsed.previousHead !== null ? parsed.previousHead : GENESIS_HASH);
   for (const e of events) {
     if (e.previousEventHash !== prev) {
       errors.push(`seq ${e.seq}: previousEventHash does not match expected predecessor`);
-      return { valid: false, eventCount: events.length, signatureValid: false, anchorMatch: false, errors, timestampAnomalies };
+      return verificationResult({
+        eventCount: events.length,
+        errors,
+        signatureValid: false,
+        timestampAnomalies,
+        legacy,
+        postQuantum,
+        signatureAlgorithms: suite,
+      });
     }
     const body: Omit<SecurityEvent, 'eventHash' | 'signature'> = {
       seq: e.seq,
@@ -674,13 +862,19 @@ export function verifyBundle(
     const recomputed = eventHash(body);
     if (recomputed !== e.eventHash) {
       errors.push(`seq ${e.seq}: eventHash recomputation mismatch`);
-      return { valid: false, eventCount: events.length, signatureValid: false, anchorMatch: false, errors, timestampAnomalies };
+      return verificationResult({
+        eventCount: events.length,
+        errors,
+        signatureValid: false,
+        timestampAnomalies,
+        legacy,
+        postQuantum,
+        signatureAlgorithms: suite,
+      });
     }
-    if (options.publicKey) {
-      if (!e.signature || !verifyEventSignature(e, options.publicKey)) {
-        signatureValid = false;
-        errors.push(`seq ${e.seq}: signature verification failed`);
-      }
+    if (!e.signature || !verifyEventSignature(e, publicKeys.ed25519)) {
+      signatureValid = false;
+      errors.push(`seq ${e.seq}: signature verification failed`);
     }
     prev = e.eventHash;
   }
@@ -688,7 +882,15 @@ export function verifyBundle(
   const last = events.at(-1)!;
   if (parsed.head !== undefined && parsed.head !== last.eventHash) {
     errors.push(`bundle head ${parsed.head} does not match last event hash ${last.eventHash}: tail truncation suspected`);
-    return { valid: false, eventCount: events.length, signatureValid: signatureChecked ? signatureValid : true, anchorMatch: false, errors, timestampAnomalies };
+    return verificationResult({
+      eventCount: events.length,
+      errors,
+      signatureValid: false,
+      timestampAnomalies,
+      legacy,
+      postQuantum,
+      signatureAlgorithms: suite,
+    });
   }
 
   let anchorMatch = true;
@@ -699,12 +901,15 @@ export function verifyBundle(
     }
   }
 
-  return {
-    valid: errors.length === 0,
+  return verificationResult({
+    valid: errors.length === 0 && signatureValid,
     eventCount: events.length,
-    signatureValid: signatureChecked ? signatureValid : true,
+    signatureValid,
     anchorMatch,
     errors,
     timestampAnomalies,
-  };
+    legacy,
+    postQuantum,
+    signatureAlgorithms: suite,
+  });
 }

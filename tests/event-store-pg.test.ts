@@ -23,6 +23,7 @@ import {
   type EventStore,
   type SecurityEvent,
 } from '../src/events.ts';
+import { eventPublicKeys } from '../src/signing-keys.ts';
 import { MIGRATIONS, PostgresEventLog } from '../src/event-store-pg.ts';
 import { ResourceRegistry, defineResource } from '../src/registry.ts';
 import { AuthorizationService } from '../src/pdp.ts';
@@ -117,7 +118,7 @@ describe('M12 EventStore parity across backends', () => {
           assert.equal(store.verify({ publicKey: eventPublicKey() }).valid, true);
           const bundle = store.bundle();
           assert.equal((JSON.parse(bundle) as { events: unknown[] }).events.length, base + seeded.length);
-          assert.equal(verifyBundle(bundle, { publicKey: eventPublicKey() }).valid, true);
+          assert.equal(verifyBundle(bundle, { publicKeys: eventPublicKeys() }).valid, true);
         } finally {
           cleanup();
         }

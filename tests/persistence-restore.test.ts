@@ -329,7 +329,7 @@ describe('M12 backup + restore rehearsal (ADR-018: restore is rehearsed, not ass
         assert.equal(restored.all().length, 2, 'one store.migrate event + one seeded event survived the dump');
 
         const exp = restored.exportFor({ tenantId: 't-restore' });
-        assert.equal(verifyBundle(exp, { publicKey: eventPublicKey() }).valid, true);
+        assert.equal(verifyBundle(exp, { publicKey: eventPublicKey(), allowLegacy: true }).valid, true);
 
         assert.deepEqual(await restoredStore.getProject('t-restore', 'proj-1'), project);
         assert.deepEqual(await restoredStore.getTask('t-restore', 'task-1'), task);

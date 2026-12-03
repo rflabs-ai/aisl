@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { createPublicKey } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { runAttackCorpus } from './attacks.ts';
 import { hasSecretInArgv } from './argv-guard.ts';
 import {
@@ -41,6 +41,7 @@ import { mockAuth } from './mock-auth.ts';
 import {
   verifyBundle,
   eventPublicKey,
+  eventSigningKeyPair,
   EventLog,
   StoreUnavailableError,
   GENESIS_HASH,
@@ -51,6 +52,7 @@ import {
   type SecurityEvent,
   type EventStore,
 } from './events.ts';
+import { eventPublicKeys } from './signing-keys.ts';
 import { diffDecisions, goldenHash, loadFixtures, loadGolden, simulate, verifyGolden, type Scenario } from './policy-testing.ts';
 import { analyzePolicy, formatFindings } from './policy-analysis.ts';
 import { evaluateMutants, mutateRules, summarize } from './mutation.ts';
@@ -106,6 +108,8 @@ import {
   assertSuitePolicy,
   requiredSignaturesFromEnv,
   signatureSuiteFromEnv,
+  type SignaturePrivateKeys,
+  type SignaturePublicKeys,
 } from './signature-suite.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -161,6 +165,18 @@ async function demo(): Promise<void> {
   const world = await buildWorldAsync();
   const r = world.resources;
   let failed = false;
+
+  // M3/H11 demo keys: the process's Ed25519 event key (ephemeral without env)
+  // plus a fresh ML-DSA-87 pair. The demo never depends on env keys.
+  const demoMlDsa = generateKeyPairSync('ml-dsa-87');
+  const demoEventPrivate: SignaturePrivateKeys = {
+    ed25519: eventSigningKeyPair().privateKey,
+    'ml-dsa-87': demoMlDsa.privateKey,
+  };
+  const demoEventPublic: SignaturePublicKeys = {
+    ed25519: eventSigningKeyPair().publicKey,
+    'ml-dsa-87': demoMlDsa.publicKey,
+  };
 
   heading('MVP DEMO — high-assurance AI execution environment');
   console.log(`  tenant: ${TENANT_A}   model: scripted (assumed hostile)   sandbox: in-process (no isolation yet)`);
@@ -227,14 +243,15 @@ async function demo(): Promise<void> {
   heading('11. M3: signed events, anchor, and offline verification');
   const signed = world.eventLog.verify({ publicKey: eventPublicKey() });
   const anchorContent = world.eventLog.anchor();
-  const offline = verifyBundle(world.eventLog.bundle(), {
-    publicKey: eventPublicKey(),
+  const demoBundle = bundleFromEvents(events, { privateKeys: demoEventPrivate });
+  const offline = verifyBundle(demoBundle, {
+    publicKeys: demoEventPublic,
     ...(anchorContent ? { anchorContent } : {}),
   });
   const sampleEvent = events.at(-1);
   console.log(`  per-event signatures: every event has an Ed25519 signature (sample: ${sampleEvent?.signature ? sampleEvent.signature.slice(0, 24) + '...' : 'none'})`);
   console.log(`  signature chain verification: ${signed.valid ? 'VALID' : 'INVALID'}`);
-  console.log(`  offline verifier (no DB): ${offline.valid ? 'VALID' : 'INVALID'} (${offline.eventCount} events)`);
+  console.log(`  offline verifier (no DB): ${offline.valid ? 'VALID' : 'INVALID'} (${offline.eventCount} events, suite ${offline.signatureAlgorithms.join('+')})`);
   if (process.env.AISL_DEMO_DEBUG) {
     console.log(`  offline verifier errors: ${offline.errors.join('; ')}`);
   }
@@ -809,7 +826,7 @@ async function demo(): Promise<void> {
         outPath: h13BundlePath,
       });
       const h13Parsed = JSON.parse(readFileSync(h13BundlePath, 'utf8')) as IncidentBundle;
-      const h13Verified = verifyIncidentBundle(h13Parsed, { publicKey: eventPublicKey() });
+      const h13Verified = verifyIncidentBundle(h13Parsed, { publicKey: eventPublicKey(), allowLegacy: true });
       line(
         'preserve incident window',
         h13Verified.valid ? 'VERIFIED' : 'FAIL',
@@ -944,12 +961,12 @@ async function demo(): Promise<void> {
       }
       await h11Store.flushAnchors();
       const h11Events = h11Store.all();
-      const checkpoint = createCheckpoint(h11Events);
+      const checkpoint = createCheckpoint(h11Events, { privateKeys: demoEventPrivate });
       const witnessHeads = await fetchWitnessHeads('https://witness.demo/heads', { fetchFn: witnessFetch });
       const witnessSource = { name: 'witness', content: witnessHeadsToAnchorContent(witnessHeads) };
-      const verified = verifyAnchoredEvidence(h11Store.bundle(), {
+      const verified = verifyAnchoredEvidence(bundleFromEvents(h11Events, { privateKeys: demoEventPrivate }), {
         sources: [{ name: 'local-file', content: h11Store.anchor() }, witnessSource],
-        publicKey: eventPublicKey(),
+        publicKeys: demoEventPublic,
         checkpoint,
       });
       const h11Check = (ok: boolean): void => {
@@ -963,8 +980,8 @@ async function demo(): Promise<void> {
       h11Check(verified.valid);
 
       const rewritten = resignChain(h11Events.slice(0, 4));
-      const selfCheck = verifyBundle(bundleFromEvents(rewritten), { publicKey: eventPublicKey() });
-      const caught = verifyCheckpoint(checkpoint, rewritten, { publicKey: eventPublicKey() });
+      const selfCheck = verifyBundle(bundleFromEvents(rewritten, { privateKeys: demoEventPrivate }), { publicKeys: demoEventPublic });
+      const caught = verifyCheckpoint(checkpoint, rewritten, { publicKeys: demoEventPublic });
       const truncationCaught = !caught.valid && selfCheck.valid;
       line(
         're-signed chain truncation (host attacker has the key)',
@@ -975,9 +992,9 @@ async function demo(): Promise<void> {
 
       const forkedLines = h11Store.anchor().split('\n');
       forkedLines[3] = `3:${'f'.repeat(64)}`;
-      const forked = verifyAnchoredEvidence(h11Store.bundle(), {
+      const forked = verifyAnchoredEvidence(bundleFromEvents(h11Store.all(), { privateKeys: demoEventPrivate }), {
         sources: [{ name: 'local-file-forked', content: forkedLines.join('\n') }, witnessSource],
-        publicKey: eventPublicKey(),
+        publicKeys: demoEventPublic,
       });
       line(
         'anchor fork (two sources disagree)',
@@ -1855,7 +1872,7 @@ async function evidenceCommand(): Promise<void> {
   const usage = (): void => {
     console.error('  usage: evidence status');
     console.error('         evidence checkpoint [outPath] [previousCheckpointPath]');
-    console.error('         evidence verify <bundlePath> [anchorPath] [checkpointPath]');
+    console.error('         evidence verify <bundlePath> [anchorPath] [checkpointPath] [--allow-legacy]');
     console.error('         evidence witness <url> [anchorPath]');
     console.error('         evidence hold <tenantId> <fromSeq> <toSeq> <reason...>');
     console.error('         evidence release <holdSeq> <reason...>');
@@ -1901,7 +1918,7 @@ async function evidenceCommand(): Promise<void> {
       requireVerifiableChain();
       const checkpoint = createCheckpoint(events, previous ? { previous } : {});
       const verified = verifyCheckpoint(checkpoint, events, {
-        publicKey: eventPublicKey(),
+        publicKeys: eventPublicKeys(),
         ...(previous ? { previous } : {}),
       });
       if (!verified.valid) throw new Error(`checkpoint failed self-verification: ${verified.errors.join('; ')}`);
@@ -1914,10 +1931,12 @@ async function evidenceCommand(): Promise<void> {
     }
 
     if (sub === 'verify') {
-      const bundlePath = process.argv[4] ?? '';
+      const args = process.argv.slice(4).filter((arg) => arg !== '--allow-legacy');
+      const allowLegacy = process.argv.includes('--allow-legacy');
+      const bundlePath = args[0] ?? '';
       if (!bundlePath) return usage();
-      const anchorPath = process.argv[5];
-      const checkpointPath = process.argv[6];
+      const anchorPath = args[1];
+      const checkpointPath = args[2];
       const sources = anchorPath
         ? [{ name: 'anchor-file', content: readFileSync(anchorPath, 'utf8') }]
         : [];
@@ -1926,11 +1945,17 @@ async function evidenceCommand(): Promise<void> {
         : undefined;
       const result = verifyAnchoredEvidence(readFileSync(bundlePath, 'utf8'), {
         sources,
-        publicKey: eventPublicKey(),
+        publicKeys: eventPublicKeys(),
+        allowLegacy,
         ...(checkpoint ? { checkpoint } : {}),
       });
       heading('EVIDENCE VERIFY (H11, ADR-031)');
       line('bundle chain + signatures', result.bundle.valid ? 'VALID' : 'INVALID', `${result.bundle.eventCount} events`);
+      line(
+        'artifact class',
+        result.bundle.legacy ? 'LEGACY Ed25519-only' : 'v2 signature suite',
+        `suite ${result.bundle.signatureAlgorithms.join('+') || 'unknown'}; post-quantum: ${result.bundle.postQuantum ? 'yes' : 'no'}${result.bundle.legacy ? ' (--allow-legacy)' : ''}`,
+      );
       for (const source of result.sources) {
         line(
           `source ${source.name}`,
@@ -1966,7 +1991,7 @@ async function evidenceCommand(): Promise<void> {
         { name: 'witness', content: witnessHeadsToAnchorContent(heads) },
         ...(anchorPath ? [{ name: 'anchor-file', content: readFileSync(anchorPath, 'utf8') }] : []),
       ];
-      const result = verifyAnchoredEvidence(world.eventLog.bundle(), { sources, publicKey: eventPublicKey() });
+      const result = verifyAnchoredEvidence(world.eventLog.bundle(), { sources, publicKeys: eventPublicKeys() });
       heading('EVIDENCE WITNESS (H11, ADR-031)');
       line('witness heads', heads.length > 0 ? 'FETCHED' : 'EMPTY', `${heads.length} heads from the configured witness`);
       for (const source of result.sources) {

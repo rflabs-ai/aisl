@@ -7,6 +7,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPublicKey, generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { bundleFromEvents, EventLog } from '../src/events.ts';
 import { signSignatureMap } from '../src/signature-suite.ts';
 import {
   buildSigningKeys,
@@ -107,6 +108,22 @@ describe('signing keys', () => {
     const serialized = JSON.stringify({ ...body, signatures });
     for (const material of [ED_PRIVATE, ML_PRIVATE, 'BEGIN PRIVATE KEY']) {
       assert.equal(serialized.includes(material), false);
+    }
+
+    const log = new EventLog();
+    log.append({
+      tenantId: 't',
+      principal: 'p',
+      actor: 'p',
+      actorKind: 'agent',
+      action: 'read',
+      result: 'success',
+    });
+    const artifact = bundleFromEvents(log.all(), {
+      privateKeys: { ed25519: ED.privateKey, 'ml-dsa-87': ML.privateKey },
+    });
+    for (const material of [ED_PRIVATE, ML_PRIVATE, 'BEGIN PRIVATE KEY']) {
+      assert.equal(artifact.includes(material), false, 'a v2 artifact carries no key material');
     }
 
     let message = '';

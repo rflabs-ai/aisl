@@ -46,12 +46,15 @@ import {
   type AnchorSinkStatus,
   type EvidenceCheckpoint,
 } from '../src/anchors.ts';
+import { eventPublicKeys } from '../src/signing-keys.ts';
 import { RetentionLedger } from '../src/retention.ts';
 import { AnchorRegistry } from '../src/rest-anchors.ts';
 import { authorizationRoot } from '../src/pdp.ts';
 import { buildWorld } from '../src/scenario.ts';
 // Pins durable Ed25519 + ML-DSA-87 event keys for this process.
 import '../src/testing.ts';
+
+const PUBLIC_KEYS = eventPublicKeys();
 
 function tmpDir(name: string): string {
   return mkdtempSync(join(tmpdir(), `asl-h11-${name}-`));
@@ -376,7 +379,7 @@ describe('H11: anchor parsing and reconciliation', () => {
     const events = [appendEvent(log), appendEvent(log), appendEvent(log)];
     const result = verifyAnchoredEvidence(bundleFromEvents(events), {
       sources: [{ name: 'local', content: anchorContent(events) }],
-      publicKey: eventPublicKey(),
+      publicKeys: PUBLIC_KEYS,
     });
     assert.equal(result.valid, true, result.errors.join('; '));
     assert.equal(result.unanchored, false);
@@ -388,7 +391,7 @@ describe('H11: anchor parsing and reconciliation', () => {
   test('a bundle with no source is reported unanchored, never silently anchored', () => {
     const log = new EventLog();
     const events = [appendEvent(log), appendEvent(log)];
-    const result = verifyAnchoredEvidence(bundleFromEvents(events), { publicKey: eventPublicKey() });
+    const result = verifyAnchoredEvidence(bundleFromEvents(events), { publicKeys: PUBLIC_KEYS });
     assert.equal(result.bundle.valid, true);
     assert.equal(result.unanchored, true);
     assert.equal(result.valid, true);
@@ -401,7 +404,7 @@ describe('H11: anchor parsing and reconciliation', () => {
     lines[1] = `1:${'f'.repeat(64)}`; // still well-formed, wrong hash
     const result = verifyAnchoredEvidence(bundleFromEvents(events), {
       sources: [{ name: 'local', content: lines.join('\n') }],
-      publicKey: eventPublicKey(),
+      publicKeys: PUBLIC_KEYS,
     });
     assert.equal(result.valid, false);
     assert.match(result.sources[0]!.errors.join('; '), /seq 1/);
@@ -413,7 +416,7 @@ describe('H11: anchor parsing and reconciliation', () => {
     const sliced = full.slice(0, 5);
     const result = verifyAnchoredEvidence(bundleFromEvents(sliced), {
       sources: [{ name: 'local', content: anchorContent(full) }],
-      publicKey: eventPublicKey(),
+      publicKeys: PUBLIC_KEYS,
     });
     assert.equal(result.valid, false);
     assert.equal(result.sources[0]!.aheadOfBundle, true);
@@ -427,7 +430,7 @@ describe('H11: anchor parsing and reconciliation', () => {
     lines.splice(2, 1); // selective deletion: seq 2 vanishes
     const result = verifyAnchoredEvidence(bundleFromEvents(events), {
       sources: [{ name: 'local', content: lines.join('\n') + '\n' }],
-      publicKey: eventPublicKey(),
+      publicKeys: PUBLIC_KEYS,
     });
     assert.equal(result.valid, false);
     assert.match(result.sources[0]!.errors.join('; '), /gap|order/i);
@@ -444,7 +447,7 @@ describe('H11: anchor parsing and reconciliation', () => {
         { name: 'local', content: a.join('\n') },
         { name: 'witness', content: b.join('\n') },
       ],
-      publicKey: eventPublicKey(),
+      publicKeys: PUBLIC_KEYS,
     });
     assert.equal(result.valid, false);
     assert.equal(result.fork?.seq, 2);
@@ -456,7 +459,7 @@ describe('H11: anchor parsing and reconciliation', () => {
     const events = Array.from({ length: 6 }, () => appendEvent(log));
     const result = verifyAnchoredEvidence(bundleFromEvents(events), {
       sources: [{ name: 'witness', content: anchorContent(events.slice(0, 4)) }],
-      publicKey: eventPublicKey(),
+      publicKeys: PUBLIC_KEYS,
     });
     assert.equal(result.valid, false);
     assert.equal(result.sources[0]!.matchesBundleHead, false);
@@ -478,7 +481,7 @@ describe('H11: anchor parsing and reconciliation', () => {
     );
     const result = verifyAnchoredEvidence(bundleFromEvents(events), {
       sources: [{ name: 'local', content: anchorContent(events) }],
-      publicKey: eventPublicKey(),
+      publicKeys: PUBLIC_KEYS,
     });
     assert.equal(result.bundle.valid, true, result.bundle.errors.join('; '));
     assert.equal(result.valid, true);
@@ -500,7 +503,7 @@ describe('H11: operator-held checkpoints', () => {
     assert.equal(checkpoint.createdAt, 1234);
     assert.equal(checkpoint.previousCheckpointDigest, null);
 
-    const verified = verifyCheckpoint(checkpoint, events, { publicKey: eventPublicKey() });
+    const verified = verifyCheckpoint(checkpoint, events, { publicKeys: PUBLIC_KEYS });
     assert.equal(verified.valid, true, verified.errors.join('; '));
     assert.match(checkpointDigest(checkpoint), /^[0-9a-f]{64}$/);
   });
@@ -514,7 +517,7 @@ describe('H11: operator-held checkpoints', () => {
     const events = Array.from({ length: 5 }, () => appendEvent(log));
     const checkpoint = createCheckpoint(events);
     const truncated = rebuildChain(events.slice(0, 3));
-    const result = verifyCheckpoint(checkpoint, truncated, { publicKey: eventPublicKey() });
+    const result = verifyCheckpoint(checkpoint, truncated, { publicKeys: PUBLIC_KEYS });
     assert.equal(result.valid, false);
     assert.match(result.errors.join('; '), /truncat/i);
   });
@@ -529,10 +532,10 @@ describe('H11: operator-held checkpoints', () => {
       change: (e) => ({ ...e, action: 'delete', metadata: { note: 'rewritten' } }),
     });
     // The rewritten chain verifies against itself — signatures are valid.
-    const selfCheck = verifyBundle(bundleFromEvents(rewritten), { publicKey: eventPublicKey() });
+    const selfCheck = verifyBundle(bundleFromEvents(rewritten), { publicKeys: PUBLIC_KEYS });
     assert.equal(selfCheck.valid, true, 'rewritten chains are internally valid; that is the threat');
     // The checkpoint still catches it at the bound seq.
-    const result = verifyCheckpoint(checkpoint, rewritten, { publicKey: eventPublicKey() });
+    const result = verifyCheckpoint(checkpoint, rewritten, { publicKeys: PUBLIC_KEYS });
     assert.equal(result.valid, false);
     assert.match(result.errors.join('; '), /seq 4|rewrit|does not match/i);
   });
@@ -542,10 +545,12 @@ describe('H11: operator-held checkpoints', () => {
     const events = Array.from({ length: 3 }, () => appendEvent(log));
     const checkpoint = createCheckpoint(events);
     const tampered: EvidenceCheckpoint = { ...checkpoint, headHash: 'f'.repeat(64) };
-    assert.equal(verifyCheckpoint(tampered, events, { publicKey: eventPublicKey() }).valid, false);
+    assert.equal(verifyCheckpoint(tampered, events, { publicKeys: PUBLIC_KEYS }).valid, false);
 
     const other = generateKeyPairSync('ed25519');
-    const wrongKey = verifyCheckpoint(checkpoint, events, { publicKey: other.publicKey });
+    const wrongKey = verifyCheckpoint(checkpoint, events, {
+      publicKeys: { ...PUBLIC_KEYS, ed25519: other.publicKey },
+    });
     assert.equal(wrongKey.valid, false);
     assert.match(wrongKey.errors.join('; '), /signature/i);
   });
@@ -566,7 +571,7 @@ describe('H11: operator-held checkpoints', () => {
       previousCheckpointDigest: null,
     };
     const signature = cryptoSign(null, Buffer.from(canonicalJson(body), 'utf8'), eventSigningKeyPair().privateKey).toString('base64');
-    const result = verifyCheckpoint({ ...body, signature }, events, { publicKey: eventPublicKey() });
+    const result = verifyCheckpoint({ ...body, signature }, events, { publicKeys: PUBLIC_KEYS, allowLegacy: true });
     assert.equal(result.valid, false);
     assert.match(result.errors.join('; '), /eventCount/);
   });
@@ -576,21 +581,83 @@ describe('H11: operator-held checkpoints', () => {
     const events = Array.from({ length: 3 }, () => appendEvent(log));
     const first = createCheckpoint(events.slice(0, 2), { now: 1000 });
     const second = createCheckpoint(events, { previous: first, now: 2000 });
-    assert.equal(verifyCheckpoint(second, events, { publicKey: eventPublicKey(), previous: first }).valid, true);
+    assert.equal(verifyCheckpoint(second, events, { publicKeys: PUBLIC_KEYS, previous: first }).valid, true);
 
     // A correctly signed checkpoint that chains to a different predecessor.
     const other = createCheckpoint(events.slice(0, 2), { now: 9999 });
     const broken = createCheckpoint(events, { previous: other, now: 3000 });
-    const brokenResult = verifyCheckpoint(broken, events, { publicKey: eventPublicKey(), previous: first });
+    const brokenResult = verifyCheckpoint(broken, events, { publicKeys: PUBLIC_KEYS, previous: first });
     assert.equal(brokenResult.valid, false);
     assert.match(brokenResult.errors.join('; '), /chain|digest mismatch/i);
 
     // Same seq as the previous checkpoint but a different head: a signed fork.
     const forkedChain = rebuildChain(events, { at: 0, change: (e) => ({ ...e, metadata: { note: 'fork' } }) });
     const forked = createCheckpoint(forkedChain.slice(0, 2), { previous: first, now: 4000 });
-    const forkResult = verifyCheckpoint(forked, forkedChain, { publicKey: eventPublicKey(), previous: first });
+    const forkResult = verifyCheckpoint(forked, forkedChain, { publicKeys: PUBLIC_KEYS, previous: first });
     assert.equal(forkResult.valid, false);
     assert.match(forkResult.errors.join('; '), /fork|same seq/i);
+  });
+
+  test('dropping either checkpoint signature fails with the named algorithm', () => {
+    const log = new EventLog();
+    const events = Array.from({ length: 3 }, () => appendEvent(log));
+    const checkpoint = createCheckpoint(events);
+    assert.equal(checkpoint.version, 2);
+    if (checkpoint.version !== 2) return;
+    for (const algorithm of ['ed25519', 'ml-dsa-87'] as const) {
+      const signatures = { ...checkpoint.signatures };
+      delete signatures[algorithm];
+      const result = verifyCheckpoint({ ...checkpoint, signatures }, events, { publicKeys: PUBLIC_KEYS });
+      assert.equal(result.valid, false, `${algorithm} removal must fail`);
+      assert.match(result.errors.join('; '), new RegExp(`missing-signature: ${algorithm}`));
+    }
+  });
+
+  test('a v1 checkpoint verifies only with allowLegacy', () => {
+    const log = new EventLog();
+    const events = Array.from({ length: 3 }, () => appendEvent(log));
+    const checkpoint = createCheckpoint(events, { version: 1 });
+
+    const refused = verifyCheckpoint(checkpoint, events, { publicKeys: PUBLIC_KEYS });
+    assert.equal(refused.valid, false);
+    assert.match(refused.errors.join('; '), /legacy-refused/);
+
+    const legacy = verifyCheckpoint(checkpoint, events, { publicKeys: PUBLIC_KEYS, allowLegacy: true });
+    assert.equal(legacy.valid, true, legacy.errors.join('; '));
+    assert.equal(legacy.legacy, true);
+    assert.equal(legacy.postQuantum, false);
+    assert.deepEqual([...legacy.signatureAlgorithms], ['ed25519']);
+  });
+
+  test('verifyAnchoredEvidence passes both keys to the bundle and the checkpoint', () => {
+    const log = new EventLog();
+    const events = Array.from({ length: 4 }, () => appendEvent(log));
+    const checkpoint = createCheckpoint(events);
+    const result = verifyAnchoredEvidence(bundleFromEvents(events), {
+      sources: [{ name: 'local', content: anchorContent(events) }],
+      publicKeys: PUBLIC_KEYS,
+      checkpoint,
+    });
+    assert.equal(result.bundle.valid, true, result.bundle.errors.join('; '));
+    assert.equal(result.checkpoint?.valid, true, result.checkpoint?.errors.join('; '));
+    assert.equal(result.valid, true, result.errors.join('; '));
+  });
+
+  test('stripping the ML-DSA signature from the previous checkpoint breaks the chain digest', () => {
+    const log = new EventLog();
+    const events = Array.from({ length: 4 }, () => appendEvent(log));
+    const first = createCheckpoint(events.slice(0, 2), { now: 1000 });
+    const second = createCheckpoint(events, { previous: first, now: 2000 });
+    assert.equal(first.version, 2);
+    if (first.version !== 2) return;
+    const stripped: EvidenceCheckpoint = {
+      ...first,
+      signatures: { ed25519: first.signatures.ed25519 },
+    };
+    const result = verifyCheckpoint(second, events, { publicKeys: PUBLIC_KEYS, previous: stripped });
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join('; '), /missing-signature: ml-dsa-87/);
+    assert.match(result.errors.join('; '), /digest mismatch/);
   });
 });
 

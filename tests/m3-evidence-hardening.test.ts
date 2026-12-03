@@ -10,9 +10,12 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { EventLog, verifyBundle, eventPublicKey } from '../src/events.ts';
+import { EventLog, verifyBundle, bundleFromEvents, eventPublicKey, GENESIS_HASH, type SecurityEvent } from '../src/events.ts';
+import { eventPublicKeys } from '../src/signing-keys.ts';
 // Pins durable Ed25519 + ML-DSA-87 event keys for this process.
 import '../src/testing.ts';
+
+const PUBLIC_KEYS = eventPublicKeys();
 
 function tmp(name: string): string {
   return `${process.env.TEMP ?? '.'}\\ai-security-layer-m3-${name}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`;
@@ -141,7 +144,7 @@ describe('M3: head-hash anchor file', () => {
 });
 
 describe('M3: tail truncation detection', () => {
-  test('a bundle missing the last event is detected by verifyBundle', () => {
+  test('a bundle missing the last event is detected by the v2 bundle signature', () => {
     const log = new EventLog();
     appendEvent(log);
     appendEvent(log, 'two');
@@ -150,24 +153,47 @@ describe('M3: tail truncation detection', () => {
     const all = log.bundle();
     const parsed = JSON.parse(all) as { events: unknown[]; head: string };
     const truncated = JSON.stringify({ ...parsed, events: parsed.events.slice(0, -1) });
-    const result = verifyBundle(truncated, { publicKey: eventPublicKey() });
+    const result = verifyBundle(truncated, { publicKeys: PUBLIC_KEYS });
     assert.equal(result.valid, false);
     assert.equal(result.eventCount, 3);
-    assert.match(result.errors.join('|'), /previousEventHash|hash|signature|truncation/i);
+    assert.match(result.errors.join('|'), /head|signature|truncat/i);
   });
 
-  test('a bundle whose head event has been removed still produces a valid chain for the truncated prefix', () => {
+  test('v2 refuses a rewritten head because the signed suite binds it', () => {
     const log = new EventLog();
     appendEvent(log);
     appendEvent(log, 'two');
     appendEvent(log, 'three');
-    const all = log.bundle();
-    const parsed = JSON.parse(all) as { events: Array<{ seq: number; eventHash: string }>; head: string };
+    const parsed = JSON.parse(log.bundle()) as { events: Array<{ seq: number; eventHash: string }>; head: string };
     const truncatedEvents = parsed.events.slice(0, -1);
     const truncated = JSON.stringify({ ...parsed, head: truncatedEvents.at(-1)!.eventHash, events: truncatedEvents });
-    const result = verifyBundle(truncated, { publicKey: eventPublicKey() });
-    assert.equal(result.valid, true, `truncated bundle must still verify by itself; got: ${result.errors.join(' | ')}`);
+    const result = verifyBundle(truncated, { publicKeys: PUBLIC_KEYS });
+    assert.equal(result.valid, false, 'a rewritten head must break the v2 suite signature');
     assert.equal(result.eventCount, 2);
+    assert.match(result.errors.join('|'), /signature|head|truncat/i);
+  });
+
+  test('a v1 fixture still accepts the truncated prefix with allowLegacy only', () => {
+    const log = new EventLog();
+    appendEvent(log);
+    appendEvent(log, 'two');
+    appendEvent(log, 'three');
+    const parsed = JSON.parse(bundleFromEvents(log.all(), { version: 1 })) as {
+      events: Array<{ seq: number; eventHash: string }>;
+      head: string;
+    };
+    const truncatedEvents = parsed.events.slice(0, -1);
+    const truncated = JSON.stringify({ ...parsed, head: truncatedEvents.at(-1)!.eventHash, events: truncatedEvents });
+
+    const refused = verifyBundle(truncated, { publicKeys: PUBLIC_KEYS });
+    assert.equal(refused.valid, false);
+    assert.match(refused.errors.join('|'), /legacy-refused/);
+
+    const legacy = verifyBundle(truncated, { publicKeys: PUBLIC_KEYS, allowLegacy: true });
+    assert.equal(legacy.valid, true, `v1 legacy must still verify when opted in; got: ${legacy.errors.join(' | ')}`);
+    assert.equal(legacy.eventCount, 2);
+    assert.equal(legacy.legacy, true);
+    assert.equal(legacy.postQuantum, false);
   });
 });
 
@@ -183,12 +209,12 @@ describe('M3: anchor reconciliation', () => {
     const anchor = log.anchor();
     log.close();
 
-    const ok = verifyBundle(bundle, { anchorContent: anchor, publicKey: eventPublicKey() });
+    const ok = verifyBundle(bundle, { anchorContent: anchor, publicKeys: PUBLIC_KEYS });
     assert.equal(ok.valid, true);
     assert.equal(ok.anchorMatch, true);
 
     const tamperedAnchor = anchor.split('\n').slice(0, -2).concat('9999:deadbeef\n').join('\n');
-    const bad = verifyBundle(bundle, { anchorContent: tamperedAnchor, publicKey: eventPublicKey() });
+    const bad = verifyBundle(bundle, { anchorContent: tamperedAnchor, publicKeys: PUBLIC_KEYS });
     assert.equal(bad.anchorMatch, false);
     assert.equal(bad.valid, false);
 
@@ -198,17 +224,20 @@ describe('M3: anchor reconciliation', () => {
 });
 
 describe('M3: offline verifier (no database access)', () => {
-  test('an exported bundle verifies offline against the public key', () => {
+  test('an exported v2 bundle verifies offline against both public keys', () => {
     const log = new EventLog();
     appendEvent(log);
     appendEvent(log, 'two');
     appendEvent(log, 'three');
     const bundle = log.bundle();
 
-    const result = verifyBundle(bundle, { publicKey: eventPublicKey() });
+    const result = verifyBundle(bundle, { publicKeys: PUBLIC_KEYS });
     assert.equal(result.valid, true);
     assert.equal(result.eventCount, 3);
     assert.equal(result.signatureValid, true);
+    assert.equal(result.legacy, false);
+    assert.equal(result.postQuantum, true);
+    assert.deepEqual([...result.signatureAlgorithms], ['ed25519', 'ml-dsa-87']);
   });
 
   test('a tampered bundle fails offline verification without touching the database', () => {
@@ -220,12 +249,12 @@ describe('M3: offline verifier (no database access)', () => {
     parsed.events[0]!.action = 'delete';
     const tampered = JSON.stringify(parsed);
 
-    const result = verifyBundle(tampered, { publicKey: eventPublicKey() });
+    const result = verifyBundle(tampered, { publicKeys: PUBLIC_KEYS });
     assert.equal(result.valid, false);
     assert.match(result.errors.join('|'), /hash|signature|previousEventHash/i);
   });
 
-  test('a bundle with a forged signature is rejected', () => {
+  test('a bundle with a forged per-event signature is rejected', () => {
     const log = new EventLog();
     appendEvent(log);
     appendEvent(log, 'two');
@@ -234,9 +263,47 @@ describe('M3: offline verifier (no database access)', () => {
     parsed.events[0]!.signature = Buffer.alloc(64, 9).toString('base64');
     const tampered = JSON.stringify(parsed);
 
-    const result = verifyBundle(tampered, { publicKey: eventPublicKey() });
+    const result = verifyBundle(tampered, { publicKeys: PUBLIC_KEYS });
     assert.equal(result.valid, false);
     assert.equal(result.signatureValid, false);
+  });
+
+  test('dropping the ML-DSA signature fails with a named algorithm', () => {
+    const log = new EventLog();
+    appendEvent(log);
+    const parsed = JSON.parse(log.bundle()) as { signatures: Record<string, string> };
+    delete parsed.signatures['ml-dsa-87'];
+    const result = verifyBundle(JSON.stringify(parsed), { publicKeys: PUBLIC_KEYS });
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join('|'), /missing-signature: ml-dsa-87/);
+  });
+
+  test('per-event signatures remain Ed25519', () => {
+    const log = new EventLog();
+    const event = appendEvent(log);
+    assert.ok(event.signature);
+    assert.equal(Buffer.from(event.signature, 'base64').length, 64, 'Ed25519 signatures are 64 bytes');
+  });
+
+  test('a raw event array and an AuditExport require allowLegacy and a key', () => {
+    const log = new EventLog();
+    appendEvent(log);
+    appendEvent(log, 'two');
+    const exported = log.exportFor({ tenantId: 't' });
+
+    for (const input of [log.all(), exported]) {
+      const refused = verifyBundle(input, { publicKeys: PUBLIC_KEYS });
+      assert.equal(refused.valid, false);
+      assert.match(refused.errors.join('|'), /legacy-refused/);
+
+      const noKey = verifyBundle(input, { allowLegacy: true });
+      assert.match(noKey.errors.join('|'), /missing-public-key/);
+
+      const legacy = verifyBundle(input, { allowLegacy: true, publicKeys: PUBLIC_KEYS });
+      assert.equal(legacy.valid, true, legacy.errors.join('; '));
+      assert.equal(legacy.legacy, true);
+      assert.deepEqual([...legacy.signatureAlgorithms], ['ed25519']);
+    }
   });
 
   test('an undefined metadata value does not change the exported hash', () => {
@@ -254,7 +321,7 @@ describe('M3: offline verifier (no database access)', () => {
       metadata: { phase: 'secret-broker', label: 'test key', encrypted: true, value: undefined },
     });
 
-    const result = verifyBundle(log.bundle(), { publicKey: eventPublicKey() });
+    const result = verifyBundle(log.bundle(), { publicKeys: PUBLIC_KEYS });
     assert.equal(result.valid, true, result.errors.join('; '));
     assert.equal(result.eventCount, 1);
   });

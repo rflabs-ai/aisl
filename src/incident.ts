@@ -39,6 +39,7 @@ import {
 import { AuthorizationService, type FreezeEntry } from './pdp.ts';
 import { SessionManager } from './session-manager.ts';
 import { AuditQueryService } from './audit-query.ts';
+import { type SignaturePublicKeys } from './signature-suite.ts';
 
 export type IncidentScope = 'tenant' | 'global';
 
@@ -282,7 +283,12 @@ export function bundleDigest(bundle: IncidentBundle): string {
  */
 export function verifyIncidentBundle(
   bundle: IncidentBundle,
-  options: { publicKey?: KeyObject; anchorContent?: string } = {},
+  options: {
+    publicKey?: KeyObject;
+    publicKeys?: SignaturePublicKeys;
+    allowLegacy?: boolean;
+    anchorContent?: string;
+  } = {},
 ): BundleVerification {
   const errors: string[] = [];
   const digestMatches = /^[0-9a-f]{64}$/.test(bundle.digest) && bundle.digest === bundleDigest(bundle);
@@ -322,6 +328,8 @@ export function verifyIncidentBundle(
     // signatures (and the anchor head) with the shared bundle verifier.
     const offline = verifyBundle(exported, {
       ...(options.publicKey ? { publicKey: options.publicKey } : {}),
+      ...(options.publicKeys ? { publicKeys: options.publicKeys } : {}),
+      ...(options.allowLegacy !== undefined ? { allowLegacy: options.allowLegacy } : {}),
       ...(options.anchorContent ? { anchorContent: options.anchorContent } : {}),
     });
     bundleValid = offline.valid;
@@ -755,6 +763,10 @@ export class IncidentService {
     const withDigest: IncidentBundle = { ...bundle, digest: bundleDigest(bundle) };
     const verification = verifyIncidentBundle(withDigest, {
       publicKey,
+      // The incident artifact is the historical AuditExport shape (v1): this
+      // producer-side self-check opts into the legacy path explicitly. External
+      // verifiers must do the same.
+      allowLegacy: true,
       ...(anchor !== '' ? { anchorContent: anchor } : {}),
     });
     if (!verification.valid) {

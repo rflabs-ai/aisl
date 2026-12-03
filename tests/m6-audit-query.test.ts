@@ -473,10 +473,11 @@ describe('M6: Audit export and verification', () => {
     assert.equal(exported.head, exported.events.at(-1)!.eventHash);
     assert.equal(exported.previousHead, null);
 
-    // Offline verify against public key
-    const verification = verifyBundle(JSON.stringify(exported), { publicKey: eventPublicKey() });
-    assert.equal(verification.valid, true);
+    // Offline verify against public key (the AuditExport shape is v1: explicit opt-in)
+    const verification = verifyBundle(exported, { publicKey: eventPublicKey(), allowLegacy: true });
+    assert.equal(verification.valid, true, verification.errors.join(' | '));
     assert.equal(verification.signatureValid, true);
+    assert.equal(verification.legacy, true);
     assert.equal(verification.eventCount, 5);
   });
 
@@ -559,8 +560,8 @@ describe('M6: Audit export and verification', () => {
     assert.equal(sliceExport.previousHead, allEvents[4]!.eventHash);
     assert.equal(sliceExport.head, allEvents[9]!.eventHash);
 
-    const verification = verifyBundle(JSON.stringify(sliceExport), { publicKey: eventPublicKey() });
-    assert.equal(verification.valid, true);
+    const verification = verifyBundle(sliceExport, { publicKey: eventPublicKey(), allowLegacy: true });
+    assert.equal(verification.valid, true, verification.errors.join(' | '));
     assert.equal(verification.signatureValid, true);
     assert.equal(verification.eventCount, 5);
   });

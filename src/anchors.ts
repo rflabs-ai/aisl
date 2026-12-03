@@ -29,14 +29,24 @@ import { dirname } from 'node:path';
 import { createHash, sign as cryptoSign, verify as cryptoVerify, type KeyObject } from 'node:crypto';
 import { canonicalJson } from './domain.ts';
 import {
-  eventPublicKey,
-  eventSigningKeyPair,
   verifyBundle,
   type AuditExport,
   type EventStore,
   type SecurityEvent,
   type VerificationResult,
 } from './events.ts';
+import { eventPublicKeys, eventSigningKeys } from './signing-keys.ts';
+import {
+  canonicalSuite,
+  requiredSignaturesFromEnv,
+  signSignatureMap,
+  signatureSuiteFromEnv,
+  verifySignatureMap,
+  type SignatureAlgorithm,
+  type SignatureMap,
+  type SignaturePrivateKeys,
+  type SignaturePublicKeys,
+} from './signature-suite.ts';
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -396,9 +406,23 @@ function extractEvents(input: string | AuditExport | readonly SecurityEvent[]): 
  */
 export function verifyAnchoredEvidence(
   bundle: string | AuditExport | readonly SecurityEvent[],
-  options: { publicKey?: KeyObject; sources?: readonly AnchorSource[]; checkpoint?: EvidenceCheckpoint } = {},
+  options: {
+    publicKey?: KeyObject;
+    publicKeys?: SignaturePublicKeys;
+    allowLegacy?: boolean;
+    required?: readonly SignatureAlgorithm[];
+    sources?: readonly AnchorSource[];
+    checkpoint?: EvidenceCheckpoint;
+  } = {},
 ): AnchoredVerification {
-  const bundleResult = verifyBundle(bundle, options.publicKey !== undefined ? { publicKey: options.publicKey } : {});
+  const publicKeys: SignaturePublicKeys = { ...(options.publicKeys ?? {}) };
+  if (options.publicKey !== undefined) publicKeys.ed25519 = options.publicKey;
+  const commonKeys = {
+    publicKeys,
+    ...(options.allowLegacy !== undefined ? { allowLegacy: options.allowLegacy } : {}),
+    ...(options.required !== undefined ? { required: options.required } : {}),
+  };
+  const bundleResult = verifyBundle(bundle, commonKeys);
   const { events, errors: extractErrors } = extractEvents(bundle);
   const errors: string[] = [...extractErrors];
   const head = events.at(-1);
@@ -475,11 +499,7 @@ export function verifyAnchoredEvidence(
 
   let checkpoint: CheckpointVerification | undefined;
   if (options.checkpoint !== undefined) {
-    checkpoint = verifyCheckpoint(
-      options.checkpoint,
-      events,
-      options.publicKey !== undefined ? { publicKey: options.publicKey } : {},
-    );
+    checkpoint = verifyCheckpoint(options.checkpoint, events, commonKeys);
     if (!checkpoint.valid) errors.push(...checkpoint.errors.map((e) => `checkpoint: ${e}`));
   }
 
@@ -504,19 +524,45 @@ export function verifyAnchoredEvidence(
  * verify it under its own event public key. When it cannot — most commonly
  * because the process generated an ephemeral key while the chain was signed by
  * the deployment key — appending would produce records the deployment can
- * never verify. Returns the refusal message, or undefined when the chain
- * verifies (or is empty). H13 parity: `incident preserve` refuses the same
- * case with the same hint.
+ * never verify. The write suite must also be fully configured: a v2 checkpoint
+ * signed with an ephemeral ML-DSA key is unverifiable after restart.
+ *
+ * Returns the refusal message, or undefined when the chain verifies (or is
+ * empty) and the suite keys are configured. H13 parity: `incident preserve`
+ * refuses the same case with the same hint.
  */
 export function chainKeyRefusal(
   store: Pick<EventStore, 'verify'>,
-  options: { publicKey?: KeyObject; publicKeyConfigured?: boolean } = {},
+  options: {
+    publicKey?: KeyObject;
+    publicKeys?: SignaturePublicKeys;
+    publicKeyConfigured?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): string | undefined {
+  const env = options.env ?? process.env;
+  const suite = signatureSuiteFromEnv({ ...env });
+  const missing: string[] = [];
+  for (const algorithm of suite) {
+    const names = algorithm === 'ed25519'
+      ? (['EVENT_SIGNING_PRIVATE_KEY_PEM', 'EVENT_SIGNING_PUBLIC_KEY_PEM'] as const)
+      : (['EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM', 'EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM'] as const);
+    for (const name of names) {
+      const value = env[name];
+      if (value === undefined || value.trim() === '') missing.push(name);
+    }
+  }
+  if (missing.length > 0) {
+    return `refusing to sign the shared evidence chain: ${missing.join(', ')} unset. `
+      + 'Set all four event keys (EVENT_SIGNING_PRIVATE_KEY_PEM, EVENT_SIGNING_PUBLIC_KEY_PEM, '
+      + 'EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM, EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM); '
+      + 'npm run keygen:event produces the ML-DSA-87 pair.';
+  }
   const check = store.verify(options.publicKey !== undefined ? { publicKey: options.publicKey } : {});
   if (check.valid) return undefined;
   const hint =
     check.detail === 'signature mismatch' && options.publicKeyConfigured !== true
-      ? ' (event-signing key mismatch: set EVENT_SIGNING_PRIVATE_KEY_PEM + EVENT_SIGNING_PUBLIC_KEY_PEM on the signing node and in this process)'
+      ? ' (event-signing key mismatch: set EVENT_SIGNING_PRIVATE_KEY_PEM + EVENT_SIGNING_PUBLIC_KEY_PEM + EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM + EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM on the signing node and in this process)'
       : '';
   return `refusing to append to an evidence chain this process cannot verify: ${check.detail ?? 'invalid chain'}${hint}`;
 }
@@ -528,8 +574,11 @@ export function chainKeyRefusal(
 /**
  * A signed statement by the operator: "at seq N the chain head was H".
  * Held off-host, this is H11's "append-only store the runtime cannot rewrite".
+ * v1 is Ed25519-only (legacy); v2 carries a signed suite and one signature per
+ * entry. v2's digest covers the full artifact including its signatures, so the
+ * previous checkpoint's signature set is bound into the chain.
  */
-export interface EvidenceCheckpoint {
+export interface EvidenceCheckpointV1 {
   readonly type: 'asl-anchor-checkpoint';
   readonly version: 1;
   readonly seq: number;
@@ -540,7 +589,21 @@ export interface EvidenceCheckpoint {
   readonly signature: string;
 }
 
-function checkpointBody(checkpoint: EvidenceCheckpoint): Record<string, unknown> {
+export interface EvidenceCheckpointV2 {
+  readonly type: 'asl-anchor-checkpoint';
+  readonly version: 2;
+  readonly seq: number;
+  readonly headHash: string;
+  readonly eventCount: number;
+  readonly createdAt: number;
+  readonly previousCheckpointDigest: string | null;
+  readonly signatureSuite: readonly SignatureAlgorithm[];
+  readonly signatures: SignatureMap;
+}
+
+export type EvidenceCheckpoint = EvidenceCheckpointV1 | EvidenceCheckpointV2;
+
+function checkpointBodyV1(checkpoint: EvidenceCheckpointV1): Record<string, unknown> {
   return {
     type: checkpoint.type,
     version: checkpoint.version,
@@ -552,114 +615,292 @@ function checkpointBody(checkpoint: EvidenceCheckpoint): Record<string, unknown>
   };
 }
 
+function checkpointBodyV2(
+  checkpoint: EvidenceCheckpointV2,
+): Record<string, unknown> & { signatureSuite: readonly SignatureAlgorithm[] } {
+  return {
+    type: checkpoint.type,
+    version: checkpoint.version,
+    seq: checkpoint.seq,
+    headHash: checkpoint.headHash,
+    eventCount: checkpoint.eventCount,
+    createdAt: checkpoint.createdAt,
+    previousCheckpointDigest: checkpoint.previousCheckpointDigest,
+    signatureSuite: checkpoint.signatureSuite,
+  };
+}
+
+function checkpointBody(checkpoint: EvidenceCheckpoint): Record<string, unknown> {
+  return checkpoint.version === 2
+    ? checkpointBodyV2(checkpoint)
+    : checkpointBodyV1(checkpoint as EvidenceCheckpointV1);
+}
+
 export function checkpointDigest(checkpoint: EvidenceCheckpoint): string {
-  return createHash('sha256').update(canonicalJson(checkpointBody(checkpoint))).digest('hex');
+  // v1 binds the body only (historical format). v2 binds the full artifact,
+  // including the signature map, so a stripped ML-DSA signature changes the
+  // digest the next checkpoint chains to.
+  const target: unknown = checkpoint.version === 2
+    ? checkpoint
+    : checkpointBodyV1(checkpoint as EvidenceCheckpointV1);
+  return createHash('sha256').update(canonicalJson(target)).digest('hex');
 }
 
 /**
- * Sign the chain head with the existing event-signing key (no new key, no new
- * authority). The chain must be the full dense chain from seq 0: a checkpoint
- * of a slice would be an unfalsifiable claim about a window.
+ * Sign the chain head with the event signing keys (no new key, no new
+ * authority). Defaults to v2. The chain must be the full dense chain from
+ * seq 0: a checkpoint of a slice would be an unfalsifiable claim about a
+ * window. A missing ML-DSA private key throws before signing unless the caller
+ * explicitly allows an ephemeral key.
  */
 export function createCheckpoint(
   events: readonly SecurityEvent[],
-  options: { previous?: EvidenceCheckpoint; now?: number } = {},
+  options: {
+    previous?: EvidenceCheckpoint;
+    now?: number;
+    version?: 1 | 2;
+    suite?: readonly SignatureAlgorithm[];
+    privateKeys?: SignaturePrivateKeys;
+    allowEphemeral?: boolean;
+  } = {},
 ): EvidenceCheckpoint {
   if (events.length === 0) throw new Error('cannot create an evidence checkpoint for an empty chain');
   if (events[0]!.seq !== 0 || events.some((e, i) => e.seq !== i)) {
     throw new Error('cannot create an evidence checkpoint without the full chain from seq 0');
   }
   const last = events.at(-1)!;
-  const body = {
-    type: 'asl-anchor-checkpoint' as const,
-    version: 1 as const,
+  const previousCheckpointDigest = options.previous !== undefined ? checkpointDigest(options.previous) : null;
+  const version = options.version ?? 2;
+
+  if (version === 1) {
+    const body = {
+      type: 'asl-anchor-checkpoint' as const,
+      version: 1 as const,
+      seq: last.seq,
+      headHash: last.eventHash,
+      eventCount: events.length,
+      createdAt: options.now ?? Date.now(),
+      previousCheckpointDigest,
+    };
+    const privateKey = options.privateKeys?.ed25519
+      ?? eventSigningKeys({ allowEphemeral: true, suite: ['ed25519'] }).private.ed25519;
+    if (privateKey === undefined) throw new Error('missing private key for ed25519');
+    const signature = cryptoSign(null, Buffer.from(canonicalJson(body), 'utf8'), privateKey).toString('base64');
+    return { ...body, signature };
+  }
+
+  const suite = options.suite !== undefined ? canonicalSuite(options.suite) : signatureSuiteFromEnv();
+  const privateKeys = options.privateKeys
+    ?? eventSigningKeys({ allowEphemeral: options.allowEphemeral ?? false }).private;
+  const body: Record<string, unknown> & { signatureSuite: readonly SignatureAlgorithm[] } = {
+    type: 'asl-anchor-checkpoint',
+    version: 2,
     seq: last.seq,
     headHash: last.eventHash,
     eventCount: events.length,
     createdAt: options.now ?? Date.now(),
-    previousCheckpointDigest: options.previous !== undefined ? checkpointDigest(options.previous) : null,
+    previousCheckpointDigest,
+    signatureSuite: suite,
   };
-  const signature = cryptoSign(null, Buffer.from(canonicalJson(body), 'utf8'), eventSigningKeyPair().privateKey).toString('base64');
-  return { ...body, signature };
+  const signatures = signSignatureMap(body, privateKeys);
+  return { ...body, signatures } as EvidenceCheckpointV2;
 }
 
 export interface CheckpointVerification {
   readonly valid: boolean;
   readonly errors: readonly string[];
+  readonly legacy: boolean;
+  readonly postQuantum: boolean;
+  readonly signatureAlgorithms: readonly SignatureAlgorithm[];
+}
+
+function checkpointResult(
+  valid: boolean,
+  errors: readonly string[],
+  legacy = false,
+  postQuantum = false,
+  signatureAlgorithms: readonly SignatureAlgorithm[] = [],
+): CheckpointVerification {
+  return { valid, errors, legacy, postQuantum, signatureAlgorithms };
+}
+
+interface CheckpointAuthentication {
+  readonly errors: readonly string[];
+  readonly legacy: boolean;
+  readonly postQuantum: boolean;
+  readonly algorithms: readonly SignatureAlgorithm[];
+}
+
+function authenticateCheckpoint(
+  checkpoint: EvidenceCheckpoint,
+  publicKeys: SignaturePublicKeys,
+  required: readonly SignatureAlgorithm[],
+  allowLegacy: boolean,
+): CheckpointAuthentication {
+  if (checkpoint.version === 1) {
+    if (!allowLegacy) {
+      return {
+        errors: ['legacy-refused: a v1 checkpoint (Ed25519 only) requires allowLegacy: true'],
+        legacy: true,
+        postQuantum: false,
+        algorithms: ['ed25519'],
+      };
+    }
+    const errors: string[] = [];
+    if (typeof checkpoint.signature !== 'string' || checkpoint.signature === '') {
+      errors.push('checkpoint has no signature');
+    }
+    const publicKey = publicKeys.ed25519;
+    if (publicKey === undefined) errors.push('missing-public-key: ed25519');
+    if (errors.length === 0) {
+      let verified = false;
+      try {
+        verified = cryptoVerify(
+          null,
+          Buffer.from(canonicalJson(checkpointBodyV1(checkpoint)), 'utf8'),
+          publicKey!,
+          Buffer.from(checkpoint.signature, 'base64'),
+        );
+      } catch {
+        verified = false;
+      }
+      if (!verified) errors.push('checkpoint signature does not verify');
+    }
+    return { errors, legacy: true, postQuantum: false, algorithms: ['ed25519'] };
+  }
+
+  let suite: readonly SignatureAlgorithm[] = [];
+  try {
+    suite = canonicalSuite(checkpoint.signatureSuite);
+  } catch {
+    suite = [];
+  }
+  const check = verifySignatureMap(
+    checkpointBodyV2(checkpoint),
+    checkpoint.signatures,
+    publicKeys,
+    required,
+  );
+  return {
+    errors: check.errors,
+    legacy: false,
+    postQuantum: check.postQuantum,
+    algorithms: suite,
+  };
 }
 
 /**
  * Verify a checkpoint against a full chain. Refuses: structural garbage, a bad
- * signature, a chain that is not the full dense chain, a chain shorter than
- * the checkpoint (truncation), a chain whose event at the checkpointed seq
- * hashes differently (rewrite), a broken checkpoint chain (previous digest
- * mismatch), and a same-seq fork against the previous checkpoint.
+ * or missing signature, a chain that is not the full dense chain, a chain
+ * shorter than the checkpoint (truncation), a chain whose event at the
+ * checkpointed seq hashes differently (rewrite), a broken checkpoint chain
+ * (previous digest mismatch), and a same-seq fork against the previous
+ * checkpoint.
+ *
+ * v1 requires `allowLegacy: true`. v2 verifies every suite entry. When
+ * `previous` is supplied, its own signature map and full digest are verified
+ * too (one step; no recursion).
  */
 export function verifyCheckpoint(
   checkpoint: EvidenceCheckpoint,
   events: readonly SecurityEvent[],
-  options: { publicKey?: KeyObject; previous?: EvidenceCheckpoint } = {},
+  options: {
+    publicKey?: KeyObject;
+    publicKeys?: SignaturePublicKeys;
+    allowLegacy?: boolean;
+    required?: readonly SignatureAlgorithm[];
+    previous?: EvidenceCheckpoint;
+  } = {},
 ): CheckpointVerification {
+  if (!isRecord(checkpoint) || checkpoint.type !== 'asl-anchor-checkpoint') {
+    return checkpointResult(false, ['checkpoint type is not asl-anchor-checkpoint']);
+  }
+  const version = (checkpoint as { version?: unknown }).version;
+  if (version !== 1 && version !== 2) {
+    return checkpointResult(false, [`unsupported checkpoint version ${String(version)}`]);
+  }
+  const typed = checkpoint as EvidenceCheckpoint;
   const errors: string[] = [];
 
-  if (!isRecord(checkpoint) || checkpoint.type !== 'asl-anchor-checkpoint') {
-    return { valid: false, errors: ['checkpoint type is not asl-anchor-checkpoint'] };
-  }
-  if (checkpoint.version !== 1) errors.push(`unsupported checkpoint version ${String(checkpoint.version)}`);
-  if (!Number.isSafeInteger(checkpoint.seq) || checkpoint.seq < 0) errors.push('checkpoint seq is not a non-negative integer');
-  if (typeof checkpoint.headHash !== 'string' || !SHA256_HEX.test(checkpoint.headHash)) errors.push('checkpoint headHash is not a sha256 hex digest');
-  if (!Number.isSafeInteger(checkpoint.eventCount) || checkpoint.eventCount <= 0) errors.push('checkpoint eventCount is not a positive integer');
-  if (typeof checkpoint.createdAt !== 'number' || !Number.isFinite(checkpoint.createdAt)) errors.push('checkpoint createdAt is not a finite number');
-  if (checkpoint.previousCheckpointDigest !== null && (typeof checkpoint.previousCheckpointDigest !== 'string' || !SHA256_HEX.test(checkpoint.previousCheckpointDigest))) {
+  if (!Number.isSafeInteger(typed.seq) || typed.seq < 0) errors.push('checkpoint seq is not a non-negative integer');
+  if (typeof typed.headHash !== 'string' || !SHA256_HEX.test(typed.headHash)) errors.push('checkpoint headHash is not a sha256 hex digest');
+  if (!Number.isSafeInteger(typed.eventCount) || typed.eventCount <= 0) errors.push('checkpoint eventCount is not a positive integer');
+  if (typeof typed.createdAt !== 'number' || !Number.isFinite(typed.createdAt)) errors.push('checkpoint createdAt is not a finite number');
+  if (typed.previousCheckpointDigest !== null && (typeof typed.previousCheckpointDigest !== 'string' || !SHA256_HEX.test(typed.previousCheckpointDigest))) {
     errors.push('checkpoint previousCheckpointDigest is neither null nor a sha256 hex digest');
   }
-  if (typeof checkpoint.signature !== 'string' || checkpoint.signature === '') errors.push('checkpoint has no signature');
-  if (errors.length > 0) return { valid: false, errors };
+  if (errors.length > 0) return checkpointResult(false, errors);
 
-  let signatureValid = false;
-  try {
-    signatureValid = cryptoVerify(
-      null,
-      Buffer.from(canonicalJson(checkpointBody(checkpoint)), 'utf8'),
-      options.publicKey ?? eventPublicKey(),
-      Buffer.from(checkpoint.signature, 'base64'),
-    );
-  } catch {
-    signatureValid = false;
+  const allowLegacy = options.allowLegacy === true;
+  const required = options.required ?? requiredSignaturesFromEnv();
+  const explicitKeys = options.publicKeys !== undefined || options.publicKey !== undefined;
+  const publicKeys: SignaturePublicKeys = { ...(options.publicKeys ?? {}) };
+  if (options.publicKey !== undefined) publicKeys.ed25519 = options.publicKey;
+  const keys = explicitKeys ? publicKeys : eventPublicKeys();
+
+  const auth = authenticateCheckpoint(typed, keys, required, allowLegacy);
+  errors.push(...auth.errors);
+  if (errors.length > 0) {
+    return checkpointResult(false, errors, auth.legacy, auth.postQuantum, auth.algorithms);
   }
-  if (!signatureValid) return { valid: false, errors: ['checkpoint signature does not verify'] };
 
   if (events.length === 0 || events[0]!.seq !== 0 || events.some((e, i) => e.seq !== i)) {
-    return { valid: false, errors: ['checkpoint verification requires the full chain from seq 0'] };
+    return checkpointResult(
+      false,
+      ['checkpoint verification requires the full chain from seq 0'],
+      auth.legacy,
+      auth.postQuantum,
+      auth.algorithms,
+    );
   }
   const head = events.at(-1)!;
-  if (checkpoint.seq > head.seq) {
-    return { valid: false, errors: [`checkpoint seq ${checkpoint.seq} is beyond the chain head ${head.seq}: tail truncation`] };
+  if (typed.seq > head.seq) {
+    return checkpointResult(
+      false,
+      [`checkpoint seq ${typed.seq} is beyond the chain head ${head.seq}: tail truncation`],
+      auth.legacy,
+      auth.postQuantum,
+      auth.algorithms,
+    );
   }
-  const bound = events[checkpoint.seq]!;
-  if (bound.eventHash !== checkpoint.headHash) {
-    return { valid: false, errors: [`checkpoint headHash does not match the event at seq ${checkpoint.seq}: the chain was rewritten`] };
+  const bound = events[typed.seq]!;
+  if (bound.eventHash !== typed.headHash) {
+    return checkpointResult(
+      false,
+      [`checkpoint headHash does not match the event at seq ${typed.seq}: the chain was rewritten`],
+      auth.legacy,
+      auth.postQuantum,
+      auth.algorithms,
+    );
   }
-  if (checkpoint.eventCount !== checkpoint.seq + 1) {
-    errors.push(`checkpoint eventCount ${checkpoint.eventCount} does not equal seq+1 (${checkpoint.seq + 1})`);
+  if (typed.eventCount !== typed.seq + 1) {
+    errors.push(`checkpoint eventCount ${typed.eventCount} does not equal seq+1 (${typed.seq + 1})`);
   }
 
   if (options.previous !== undefined) {
     const previous = options.previous;
-    if (checkpoint.previousCheckpointDigest !== checkpointDigest(previous)) {
-      errors.push('checkpoint does not chain to the previous checkpoint (digest mismatch)');
-    }
-    if (checkpoint.seq < previous.seq) errors.push('checkpoint seq is before the previous checkpoint');
-    if (checkpoint.seq === previous.seq && checkpoint.headHash !== previous.headHash) {
-      errors.push(`checkpoint fork: same seq ${checkpoint.seq} as the previous checkpoint with a different head hash`);
-    }
-    if (checkpoint.seq > previous.seq) {
-      const previousBound = events[previous.seq];
-      if (!previousBound || previousBound.eventHash !== previous.headHash) {
-        errors.push('the previous checkpoint no longer matches the chain: fork or rewrite detected');
+    const previousVersion = isRecord(previous) ? (previous as { version?: unknown }).version : undefined;
+    if (!isRecord(previous) || previous.type !== 'asl-anchor-checkpoint' || (previousVersion !== 1 && previousVersion !== 2)) {
+      errors.push('previous checkpoint is not a supported asl-anchor-checkpoint');
+    } else {
+      const previousTyped = previous as EvidenceCheckpoint;
+      const previousAuth = authenticateCheckpoint(previousTyped, keys, required, allowLegacy);
+      errors.push(...previousAuth.errors.map((error) => `previous checkpoint: ${error}`));
+      if (typed.previousCheckpointDigest !== checkpointDigest(previousTyped)) {
+        errors.push('checkpoint does not chain to the previous checkpoint (digest mismatch)');
+      }
+      if (typed.seq < previousTyped.seq) errors.push('checkpoint seq is before the previous checkpoint');
+      if (typed.seq === previousTyped.seq && typed.headHash !== previousTyped.headHash) {
+        errors.push(`checkpoint fork: same seq ${typed.seq} as the previous checkpoint with a different head hash`);
+      }
+      if (typed.seq > previousTyped.seq) {
+        const previousBound = events[previousTyped.seq];
+        if (!previousBound || previousBound.eventHash !== previousTyped.headHash) {
+          errors.push('the previous checkpoint no longer matches the chain: fork or rewrite detected');
+        }
       }
     }
   }
 
-  return { valid: errors.length === 0, errors };
+  return checkpointResult(errors.length === 0, errors, auth.legacy, auth.postQuantum, auth.algorithms);
 }

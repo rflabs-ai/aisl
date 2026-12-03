@@ -101,7 +101,12 @@ import {
   type EvidenceCheckpoint,
 } from './anchors.ts';
 import { RetentionLedger } from './retention.ts';
-import { assertCryptoRuntime } from './signature-suite.ts';
+import {
+  assertCryptoRuntime,
+  assertSuitePolicy,
+  requiredSignaturesFromEnv,
+  signatureSuiteFromEnv,
+} from './signature-suite.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -2195,6 +2200,7 @@ if (hasSecretInArgv(argv)) {
 }
 try {
   assertCryptoRuntime();
+  assertSuitePolicy(signatureSuiteFromEnv(), requiredSignaturesFromEnv());
 } catch (error) {
   console.error(`runtime: ${(error as Error).message}`);
   process.exit(2);

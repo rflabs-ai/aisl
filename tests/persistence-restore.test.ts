@@ -18,6 +18,8 @@ import postgres from 'postgres';
 import { eventPublicKey, verifyBundle } from '../src/events.ts';
 import { PostgresEventLog } from '../src/event-store-pg.ts';
 import { PERSISTENCE_MIGRATION, PersistenceStore } from '../src/persistence.ts';
+// Pins durable Ed25519 + ML-DSA-87 event keys for this process.
+import '../src/testing.ts';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const RESTORE_DATABASE_URL = process.env.RESTORE_DATABASE_URL;

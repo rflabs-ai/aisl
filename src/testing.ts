@@ -1,27 +1,48 @@
 /** Shared test wiring. Test-only: pins signing keys so results are reproducible. */
 
-import { generateKeyPairSync } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { buildWorld, type World, type WorldOptions } from './scenario.ts';
 import { type AuthContext, type Principal } from './domain.ts';
 import { hasMfa, IdentityProvider, type IdPConfig } from './identity.ts';
 import { exportJWK, SignJWT, generateKeyPair, type JWK } from 'jose';
 import { mockAuth } from './mock-auth.ts';
+import { resetSigningKeysForTest } from './signing-keys.ts';
 
 export { mockAuth };
 
 /**
  * Serving a RestApi requires durable keys (src/key-policy.ts). The test suite
  * is a demo context, so pin them here, once, before any server starts: fixed
- * strings for the symmetric keys and a per-process Ed25519 pair for events.
+ * strings for the symmetric keys and per-process Ed25519 + ML-DSA-87 pairs for
+ * events. A private-only environment gets its public half derived.
  */
 process.env.CAPABILITY_SIGNING_KEY ??= 'test-signing-key-not-for-production';
 process.env.EVIDENCE_SEALING_KEY ??= 'test-evidence-sealing-key-not-for-production';
 process.env.SECRET_MASTER_KEY ??= 'test-secret-master-key-not-for-production-32b';
-if (process.env.EVENT_SIGNING_PRIVATE_KEY_PEM === undefined || process.env.EVENT_SIGNING_PUBLIC_KEY_PEM === undefined) {
-  const pair = generateKeyPairSync('ed25519');
-  process.env.EVENT_SIGNING_PRIVATE_KEY_PEM ??= pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
-  process.env.EVENT_SIGNING_PUBLIC_KEY_PEM ??= pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+function ensureEventKeyPair(
+  algorithm: 'ed25519' | 'ml-dsa-87',
+  privateVar: string,
+  publicVar: string,
+): void {
+  const privatePem = process.env[privateVar];
+  const publicPem = process.env[publicVar];
+  if (privatePem === undefined) {
+    if (publicPem !== undefined) return; // verification-only configuration
+    const pair = algorithm === 'ed25519' ? generateKeyPairSync('ed25519') : generateKeyPairSync('ml-dsa-87');
+    process.env[privateVar] = pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    process.env[publicVar] = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    return;
+  }
+  if (publicPem === undefined) {
+    const derived = createPublicKey(privatePem).export({ type: 'spki', format: 'pem' });
+    process.env[publicVar] = typeof derived === 'string' ? derived : derived.toString('utf8');
+  }
 }
+
+ensureEventKeyPair('ed25519', 'EVENT_SIGNING_PRIVATE_KEY_PEM', 'EVENT_SIGNING_PUBLIC_KEY_PEM');
+ensureEventKeyPair('ml-dsa-87', 'EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM', 'EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM');
+resetSigningKeysForTest();
 
 export function testWorld(options: WorldOptions = {}): World {
   return buildWorld(options);

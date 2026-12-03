@@ -50,6 +50,8 @@ import { RetentionLedger } from '../src/retention.ts';
 import { AnchorRegistry } from '../src/rest-anchors.ts';
 import { authorizationRoot } from '../src/pdp.ts';
 import { buildWorld } from '../src/scenario.ts';
+// Pins durable Ed25519 + ML-DSA-87 event keys for this process.
+import '../src/testing.ts';
 
 function tmpDir(name: string): string {
   return mkdtempSync(join(tmpdir(), `asl-h11-${name}-`));

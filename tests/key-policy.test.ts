@@ -23,7 +23,13 @@ import { RestApi } from '../src/rest-api.ts';
 import { createMockIdP, testWorld } from '../src/testing.ts';
 
 const ALL_KEYS = DURABLE_KEY_VARS;
-const EVIDENCE_KEYS = ['EVENT_SIGNING_PRIVATE_KEY_PEM', 'EVENT_SIGNING_PUBLIC_KEY_PEM', 'EVIDENCE_SEALING_KEY'] as const;
+const EVIDENCE_KEYS = [
+  'EVENT_SIGNING_PRIVATE_KEY_PEM',
+  'EVENT_SIGNING_PUBLIC_KEY_PEM',
+  'EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM',
+  'EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM',
+  'EVIDENCE_SEALING_KEY',
+] as const;
 
 function envWith(keys: readonly string[]): Record<string, string> {
   return Object.fromEntries(keys.map((name) => [name, 'set-for-test']));
@@ -117,8 +123,7 @@ describe('key policy: the decision', () => {
     assert.deepEqual(warnings, []);
   });
 
-  test('the override is explicit, warns once, and is not the default', () => {
-    const warnings: string[] = [];
+  test('the override is explicit, warns once, and is not the default', () => {    const warnings: string[] = [];
     assert.doesNotThrow(() =>
       assertDurableKeys('server', {
         env: { [EPHEMERAL_KEYS_OVERRIDE]: '1' },
@@ -133,6 +138,42 @@ describe('key policy: the decision', () => {
     assert.throws(
       () => assertDurableKeys('server', { env: { [EPHEMERAL_KEYS_OVERRIDE]: 'true' } }),
       MissingDurableKeysError,
+    );
+  });
+
+  test('an Ed25519-only write suite starts with Ed25519 keys and no ML-DSA vars', () => {
+    assert.doesNotThrow(() =>
+      assertDurableKeys('server', {
+        env: {
+          AISL_SIGNATURE_SUITE: 'ed25519',
+          AISL_REQUIRED_SIGNATURES: 'ed25519',
+          CAPABILITY_SIGNING_KEY: 'set-for-test',
+          EVENT_SIGNING_PRIVATE_KEY_PEM: 'set-for-test',
+          EVENT_SIGNING_PUBLIC_KEY_PEM: 'set-for-test',
+          EVIDENCE_SEALING_KEY: 'set-for-test',
+          SECRET_MASTER_KEY: 'set-for-test',
+        },
+      }),
+    );
+  });
+
+  test('the default write suite without ML-DSA vars refuses with both names', () => {
+    const env = envWith(ALL_KEYS.filter((name) => !name.includes('MLDSA')));
+    assert.throws(
+      () => assertDurableKeys('server', { env }),
+      (error: unknown) => {
+        assert.ok(error instanceof MissingDurableKeysError);
+        assert.match(error.message, /EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM/);
+        assert.match(error.message, /EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM/);
+        return true;
+      },
+    );
+  });
+
+  test('an Ed25519 write suite with the default ML-DSA floor refuses at the suite policy', () => {
+    assert.throws(
+      () => assertDurableKeys('server', { env: { ...envWith(ALL_KEYS), AISL_SIGNATURE_SUITE: 'ed25519' } }),
+      /signature suite policy: required ml-dsa-87/,
     );
   });
 });

@@ -11,6 +11,8 @@ import { rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { EventLog, verifyBundle, eventPublicKey } from '../src/events.ts';
+// Pins durable Ed25519 + ML-DSA-87 event keys for this process.
+import '../src/testing.ts';
 
 function tmp(name: string): string {
   return `${process.env.TEMP ?? '.'}\\ai-security-layer-m3-${name}-${Date.now()}-${Math.random().toString(36).slice(2)}.db`;

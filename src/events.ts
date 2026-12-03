@@ -10,11 +10,8 @@
 
 import {
   createHash,
-  generateKeyPairSync,
   sign as cryptoSign,
   verify as cryptoVerify,
-  createPrivateKey,
-  createPublicKey,
   type KeyObject,
 } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -31,6 +28,7 @@ import {
 // A full `import type` statement is erased at runtime — an inline `{ type X }`
 // would keep a load edge back to anchors.ts and close a cycle (H13 lesson).
 import type { AnchorPoint, AnchorSink } from './anchors.ts';
+import { eventPublicKeys, eventSigningKeys } from './signing-keys.ts';
 
 export type EventResult = 'success' | 'denied' | 'error';
 
@@ -330,45 +328,35 @@ export interface SigningKeyPair {
 }
 
 /**
- * Ed25519 signing key for events. Separate from the HMAC capability signing
- * key (ADR-002) so a leak of one does not break the other. Generated lazily
- * with a public-key fingerprint exposed for export.
+ * Ed25519 signing key for events (per-event signatures stay Ed25519 in this
+ * release). The cache lives in `signing-keys.ts`; this wrapper asks for the
+ * Ed25519 entry only, so the bundle's write suite never forces an ML-DSA key
+ * onto the per-event path.
  *
  * Production: supply `EVENT_SIGNING_PRIVATE_KEY_PEM` (PKCS8 PEM) plus
- * `EVENT_SIGNING_PUBLIC_KEY_PEM` for verification. Without it we generate an
+ * `EVENT_SIGNING_PUBLIC_KEY_PEM` for verification. Without them we generate an
  * ephemeral key per process — events are still signed, but the key is lost
- * across restarts (same caveat as capability signing, documented in ADR-002).
- *
- * ponytail: ephemeral-per-process key is fine for MVP. Cross-process
- * verification requires the operator to set the PEM env vars or wire HSM
- * custody (HARD stage).
+ * across restarts.
  */
-let cachedSigning: SigningKeyPair | undefined;
-let cachedPublicKey: KeyObject | undefined;
-
 export function eventSigningKeyPair(): SigningKeyPair {
-  if (cachedSigning) return cachedSigning;
-  const privPem = process.env.EVENT_SIGNING_PRIVATE_KEY_PEM;
-  const pubPem = process.env.EVENT_SIGNING_PUBLIC_KEY_PEM;
-  if (privPem && pubPem) {
-    cachedSigning = {
-      privateKey: createPrivateKey(privPem),
-      publicKey: createPublicKey(pubPem),
-    };
-    return cachedSigning;
+  const material = eventSigningKeys({ allowEphemeral: true, suite: ['ed25519'] });
+  const privateKey = material.private.ed25519;
+  const publicKey = material.public.ed25519;
+  if (privateKey === undefined || publicKey === undefined) {
+    throw new Error('Ed25519 event signing key is unavailable: set EVENT_SIGNING_PRIVATE_KEY_PEM');
   }
-  const generated = generateKeyPairSync('ed25519');
-  cachedSigning = generated;
-  process.emitWarning?.(
-    'EVENT_SIGNING_*_PEM unset: using ephemeral Ed25519 event signing key (not durable across restarts)',
-  );
-  return generated;
+  return { privateKey, publicKey };
 }
 
 export function eventPublicKey(): KeyObject {
-  if (cachedPublicKey) return cachedPublicKey;
-  cachedPublicKey = eventSigningKeyPair().publicKey;
-  return cachedPublicKey;
+  const key = eventPublicKeys().ed25519;
+  if (key === undefined) {
+    throw new Error(
+      'Ed25519 event public key is unavailable: set EVENT_SIGNING_PUBLIC_KEY_PEM '
+      + '(or EVENT_SIGNING_PRIVATE_KEY_PEM so it can be derived)',
+    );
+  }
+  return key;
 }
 
 export function signEventBody(

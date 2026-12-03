@@ -23,12 +23,21 @@
  * evidence will not survive a restart.
  */
 
+import {
+  assertSuitePolicy,
+  requiredSignaturesFromEnv,
+  signatureSuiteFromEnv,
+  type SignatureAlgorithm,
+} from './signature-suite.ts';
+
 export const EPHEMERAL_KEYS_OVERRIDE = 'AISL_ALLOW_EPHEMERAL_KEYS';
 
 export const DURABLE_KEY_VARS = [
   'CAPABILITY_SIGNING_KEY',
   'EVENT_SIGNING_PRIVATE_KEY_PEM',
   'EVENT_SIGNING_PUBLIC_KEY_PEM',
+  'EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM',
+  'EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM',
   'EVIDENCE_SEALING_KEY',
   'SECRET_MASTER_KEY',
 ] as const;
@@ -46,6 +55,8 @@ interface KeyRequirement {
   readonly why: string;
   /** How to produce a durable value. */
   readonly how: string;
+  /** Required only when the write suite includes this algorithm. */
+  readonly suiteAlgorithm?: SignatureAlgorithm;
 }
 
 const SERVER_REQUIREMENTS: readonly KeyRequirement[] = [
@@ -63,6 +74,18 @@ const SERVER_REQUIREMENTS: readonly KeyRequirement[] = [
     name: 'EVENT_SIGNING_PUBLIC_KEY_PEM',
     why: 'a restarted process cannot verify the existing event chain',
     how: 'the matching SPKI PEM (openssl pkey -pubout)',
+  },
+  {
+    name: 'EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM',
+    why: 'a restarted process cannot sign new bundles and checkpoints under the post-quantum key the existing anchors were signed with',
+    how: 'an ML-DSA-87 PKCS8 PEM produced by npm run keygen:event',
+    suiteAlgorithm: 'ml-dsa-87',
+  },
+  {
+    name: 'EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM',
+    why: 'a restarted process cannot verify the post-quantum half of existing bundles and checkpoints',
+    how: 'an ML-DSA-87 SPKI PEM produced by npm run keygen:event',
+    suiteAlgorithm: 'ml-dsa-87',
   },
   {
     name: 'EVIDENCE_SEALING_KEY',
@@ -91,6 +114,18 @@ const PERSISTENT_REQUIREMENTS: readonly KeyRequirement[] = [
     name: 'EVENT_SIGNING_PUBLIC_KEY_PEM',
     why: 'a restarted process cannot verify the stored event chain',
     how: 'the matching SPKI PEM (openssl pkey -pubout)',
+  },
+  {
+    name: 'EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM',
+    why: 'a restarted process cannot sign bundles and checkpoints under the post-quantum key the stored anchors were signed with',
+    how: 'an ML-DSA-87 PKCS8 PEM produced by npm run keygen:event',
+    suiteAlgorithm: 'ml-dsa-87',
+  },
+  {
+    name: 'EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM',
+    why: 'a restarted process cannot verify the post-quantum half of stored bundles and checkpoints',
+    how: 'an ML-DSA-87 SPKI PEM produced by npm run keygen:event',
+    suiteAlgorithm: 'ml-dsa-87',
   },
   {
     name: 'EVIDENCE_SEALING_KEY',
@@ -151,7 +186,13 @@ export interface KeyPolicyDeps {
 export function assertDurableKeys(mode: KeyMode, deps: KeyPolicyDeps = {}): void {
   if (mode === 'demo') return;
   const env = deps.env ?? process.env;
-  const missing = REQUIREMENTS[mode]
+  const write = signatureSuiteFromEnv({ ...env });
+  const required = requiredSignaturesFromEnv({ ...env });
+  assertSuitePolicy(write, required);
+  const requirements = REQUIREMENTS[mode].filter(
+    (requirement) => requirement.suiteAlgorithm === undefined || write.includes(requirement.suiteAlgorithm),
+  );
+  const missing = requirements
     .map((requirement) => requirement.name)
     .filter((name) => !isSet(env[name]));
   if (missing.length === 0) return;

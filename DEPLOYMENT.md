@@ -131,9 +131,13 @@ witnesses that make a host-level rewrite detectable.
   configuration, the sink counters are on the sink object for embedders).
 - **Checkpoints (manual, offline):**
   `node src/cli.ts evidence checkpoint [outPath] [previousCheckpointPath]`
-  signs the current head with the event key set (v2: Ed25519 + ML-DSA-87) and
-  writes
-  `asl-anchor-checkpoint` JSON. **Move it off the host** (password manager,
+  signs the current head with the event key set (v3 by default: Ed25519 +
+  ML-DSA-87) and writes
+  `asl-anchor-checkpoint` JSON. A v3 checkpoint also carries an RFC 6962
+  `merkleRoot` over its batch (`batchFromSeq`, `batchToSeq`, `leafCount`; at
+  most the most recent 1,000 events since the previous checkpoint), so every
+  batch event has an inclusion proof under that one signature. **Move it off
+  the host** (password manager,
   WORM share, customer archive) and keep the chain: pass the previous
   checkpoint for the next one - chaining refuses a broken link and a same-seq
   fork. A checkpoint catches a truncated chain, a rewritten event at the
@@ -141,16 +145,34 @@ witnesses that make a host-level rewrite detectable.
   the "append-only store the runtime cannot rewrite" in file form; no service
   required. **Interval:** take one at most every 1,000 events or every 24
   hours, whichever comes first, so the off-host witness keeps pace with the
-  chain. A v1 checkpoint is legacy and verifies only with `--allow-legacy`.
+  chain. A v2 checkpoint still verifies; a v1 checkpoint is legacy and
+  verifies only with `--allow-legacy`.
+- **Per-event inclusion proofs:** `node src/cli.ts evidence prove <bundlePath>
+  <checkpointPath> [outPath]` writes `asl-evidence-inclusion` JSON: the full
+  signed checkpoint plus one `{ seq, eventHash, index, path }` proof per batch
+  event, about 320 raw sibling bytes per proof (about 780 KB of JSON at the
+  1,000-event cap). It is
+  the per-event inclusion artifact for a tenant slice; a proof binds the event
+  hash to the signed root, and a tampered event or a proof from another batch
+  refuses. The artifact is not trusted by itself: it is only as good as the
+  checkpoint key custody. Events older than the batch window are bound by the
+  hash chain to the signed head, not directly by that root.
 - **Verification:**
-  `node src/cli.ts evidence verify <bundlePath> [anchorPath] [checkpointPath]`
+  `node src/cli.ts evidence verify <bundlePath> [anchorPath] [checkpointOrInclusionPath]`
   reports per-source binding/coverage, a `fork` when two sources disagree at
   one seq, tail truncation when a source is ahead of the bundle, timestamp
-  anomalies, and exits nonzero on any failure. With no source/checkpoint the
+  anomalies, and the Merkle inclusion verdict when the third argument is an
+  `asl-evidence-inclusion` artifact (a checkpoint file is auto-detected by its
+  `type`). It exits nonzero on any failure. With no source/checkpoint the
   result is `UNANCHORED` (chain valid, no external corroboration) — treat an
   unanchored bundle as unverified for assurance purposes.
   `node src/cli.ts evidence witness <url> [anchorPath]` fetches the witness
   heads and reconciles them with the local anchor file.
+- **Evidence artifact vs audit export:** `AuditExport` (the authorized,
+  tenant-scoped query result) is a query response, not evidence (ticket 27,
+  ADR-047). It is Ed25519-only and verifies only under `--allow-legacy`. For a
+  court/incident export take the v2 bundle (`EventLog.bundle()`), plus an
+  inclusion artifact when per-event proofs are required.
 - **Legal hold (retention):**
   `node src/cli.ts evidence hold <tenantId> <fromSeq> <toSeq> <reason...>` and
   `node src/cli.ts evidence release <holdSeq> <reason...>`. Holds are signed

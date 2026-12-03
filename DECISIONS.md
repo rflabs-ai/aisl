@@ -3389,3 +3389,86 @@ dependency is added.
   lets an attacker relabel the artifact. The suite is in the signed body.
 - *Per-event ML-DSA now.* 4,627 bytes per event (about 70x the Ed25519 size)
   before the event-volume decision; deferred to the measured phase 2.
+
+## ADR-047: A v3 checkpoint binds a Merkle batch root, and AuditExport is not evidence
+
+**Status:** accepted 2026-12-03. Implements ticket 27; the phase-2 trigger named in ADR-046 and ticket 24.
+
+**Context:** ADR-046 left per-event authenticity Ed25519-only because ML-DSA-87
+is 4,627 bytes per signature (about 72x Ed25519) and an ML-DSA operation on
+every append is too expensive for the write path. The named phase-2 options
+were per-event ML-DSA or a Merkle batch root signed per checkpoint. Ticket 27
+asks for the latter: per-event inclusion at one post-quantum signature per
+batch. The same session had to settle what `AuditExport` is, because operators
+were treating an authorized audit query result as incident evidence even
+though it is Ed25519-only and has no bundle suite.
+
+**Decision:**
+
+1. A v3 `asl-anchor-checkpoint` body adds `merkleRoot`, `batchFromSeq`,
+   `batchToSeq`, and `leafCount` to the v2 fields. It signs the same canonical
+   body with the same suite (default Ed25519 + ML-DSA-87). `createCheckpoint`
+   defaults to v3; v2 stays readable and v1 stays legacy behind `allowLegacy`.
+2. The tree is RFC 6962: leaf `SHA-256(0x00 || eventHash)`, internal node
+   `SHA-256(0x01 || left || right)`, split at the largest power of two strictly
+   below the range. `node:crypto` SHA-256 only; no runtime dependency.
+3. The batch is every event since the previous checkpoint, capped at the most
+   recent 1,000 leaves. A longer interval keeps the recent window rather than
+   refusing to checkpoint, because the interval is also the moment an operator
+   most needs an anchor. A re-checkpoint at the same head has an empty batch
+   and the RFC 6962 empty-tree root, so a same-seq fork remains detectable.
+4. `createInclusionEvidence` emits `asl-evidence-inclusion`: the full signed
+   v3 checkpoint plus one `{ seq, eventHash, index, path }` proof per batch
+   event. `verifyInclusionEvidence` verifies the checkpoint's suite, every
+   proof against the signed root, every supplied in-batch event's hash, the
+   head binding when the head event is supplied, and refuses a missing,
+   duplicate, or mis-indexed proof. `verifyAnchoredEvidence` accepts the
+   artifact and carries the verdict into the anchored result.
+5. `verifyCheckpoint` recomputes the Merkle root from the claimed batch events
+   when the full chain is available, so a host attacker who holds the signing
+   keys and re-signs a wrong root still fails.
+6. `AuditExport` is **deprecated as an evidence artifact**. It stays a
+   tenant-scoped query response: Ed25519-only, no bundle suite, no Merkle root,
+   no proofs, `allowLegacy: true` required. The evidence artifact is the v2
+   portable bundle (`EventLog.bundle()`), optionally with the inclusion
+   artifact. The JSDoc and Claim 21 say so; no new signing key is added to the
+   query path. The `asl-incident-bundle` from `incident preserve` is a
+   different artifact: it reuses the historical event shape but carries its own
+   type, version, and digest, and stays an Ed25519-only evidence artifact for
+   now. Extending it with the v3 inclusion artifact is follow-up work, not
+   implied by this decision.
+
+**Consequences:**
+
+- Per-event inclusion is Merkle-bound to one signed root, not per-event
+  ML-DSA. At the 1,000-event cap a proof is at most 10 siblings, about 320 raw
+  bytes; the 1,000-proof JSON artifact is about 787 KB.
+- The v3 checkpoint costs one SHA-256 tree over the batch (about 2,000 hashes
+  for 1,000 leaves) in addition to the suite signatures. The measured cost is
+  in `CURRENT_STATE.md` and `evidence.merkleAnchor`.
+- Events older than the most recent 1,000 are bound by the hash chain to the
+  signed head, not directly by that checkpoint's root. The limitation is
+  explicit in Claims 19 and 39 and TM-004.
+- `AuditExport` consumers that need post-quantum evidence must take the bundle.
+  Extending the export was rejected rather than deferred, so no one assumes a
+  future upgrade is coming.
+
+**Alternatives rejected:**
+
+- *Per-event ML-DSA now.* The 72x signature cost and the per-append operation
+  were the reason ADR-046 deferred it; the Merkle root gets inclusion at one
+  post-quantum operation per batch.
+- *Pair-promote Merkle tree (Bitcoin-style).* A different root for
+  non-power-of-two sizes and a different proof shape; RFC 6962 is the standard
+  audit-path construction and what ticket 27 named.
+- *Refuse a checkpoint when more than 1,000 events accumulated.* Makes the
+  first checkpoint of an existing chain fail and withholds the anchor exactly
+  when the gap is long. The sliding window is signed and its bounds are stored.
+- *Put the Merkle root and proofs in the v2 bundle.* A root without the
+  checkpoint signature is not evidence; embedding the checkpoint in the bundle
+  would make every bundle a checkpoint artifact. A separate inclusion
+  artifact keeps the v2 bundle format stable.
+- *Upgrade `AuditExport` with the v2 suite and a root.* A filtered, paginated
+  view would either sign a moving window or need a second signing key on the
+  query path, and it still would not be the bundle. Deprecating it as evidence
+  is the honest contract.

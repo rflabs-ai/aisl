@@ -601,7 +601,9 @@ describe('H11: operator-held checkpoints', () => {
   test('dropping either checkpoint signature fails with the named algorithm', () => {
     const log = new EventLog();
     const events = Array.from({ length: 3 }, () => appendEvent(log));
-    const checkpoint = createCheckpoint(events);
+    // v2 is pinned: this case owns the v2 signature-map contract. v3 adds the
+    // Merkle batch root and is covered by tests/m19-merkle-inclusion.test.ts.
+    const checkpoint = createCheckpoint(events, { version: 2 });
     assert.equal(checkpoint.version, 2);
     if (checkpoint.version !== 2) return;
     for (const algorithm of ['ed25519', 'ml-dsa-87'] as const) {
@@ -646,8 +648,8 @@ describe('H11: operator-held checkpoints', () => {
   test('stripping the ML-DSA signature from the previous checkpoint breaks the chain digest', () => {
     const log = new EventLog();
     const events = Array.from({ length: 4 }, () => appendEvent(log));
-    const first = createCheckpoint(events.slice(0, 2), { now: 1000 });
-    const second = createCheckpoint(events, { previous: first, now: 2000 });
+    const first = createCheckpoint(events.slice(0, 2), { version: 2, now: 1000 });
+    const second = createCheckpoint(events, { version: 2, previous: first, now: 2000 });
     assert.equal(first.version, 2);
     if (first.version !== 2) return;
     const stripped: EvidenceCheckpoint = {

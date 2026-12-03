@@ -278,7 +278,10 @@ two sources disagreeing at one seq = **fork**; `createCheckpoint` /
 with the event key set (Ed25519 + ML-DSA-87 by default, no new authority),
 refusing truncation, rewrite, broken chaining, same-seq forks, and bad
 signatures. A v2 checkpoint digest covers the full artifact including its
-signature map, so the previous checkpoint's signatures are bound into the chain.
+signature map, so the previous checkpoint's signatures are bound into the
+chain. A v3 checkpoint adds an RFC 6962 Merkle root over its batch (at most
+1,000 event hashes); `verifyCheckpoint` recomputes it from the chain, and
+`asl-evidence-inclusion` carries one proof per batch event (ADR-047).
 Timestamp regressions are
 reported as non-fatal anomalies; witness records carry the witness clock.
 
@@ -722,28 +725,41 @@ impact from fail-closed.
 
 ---
 
-## Claim 19 - Per-event Ed25519 plus an Ed25519+ML-DSA-87 bundle and checkpoint chain (M3, M18)
+## Claim 19 - Per-event Ed25519 plus a post-quantum batch anchor (M3, M18, M19)
 
 **Claim:** Every event appended to the evidence log is signed with an Ed25519
 key pair. The signature covers the canonical JSON of
 the event body (every field except `eventHash` and `signature`). `EventLog.verify()`
 checks the signature when a public key is supplied. Per-event signatures remain
 Ed25519: a 64-byte signature is cheap enough for every append, and adding
-ML-DSA per event (4,627 bytes) waits for the phase-2 decision. The portable
-bundle (`bundleFromEvents`, v2 by default) and the operator-held checkpoint
-(`createCheckpoint`, v2 by default) carry one signed suite, defaulting to
-Ed25519 + ML-DSA-87, and every entry must verify. A forger must break both
-algorithms or hold both private keys.
+ML-DSA per event (4,627 bytes) is not how per-event inclusion is bound. The
+portable bundle (`bundleFromEvents`, v2 by default) and the operator-held
+checkpoint (`createCheckpoint`, v3 by default) carry one signed suite,
+defaulting to Ed25519 + ML-DSA-87, and every entry must verify. A v3 checkpoint
+additionally signs an RFC 6962 Merkle root over a batch of event hashes (at
+most 1,000 leaves); an `asl-evidence-inclusion` artifact carries that signed
+checkpoint plus one inclusion proof per batch event. Per-event inclusion is
+therefore Merkle-bound to the signed root under one post-quantum signature per
+batch, not per-event ML-DSA. A forger must break both algorithms or hold both
+private keys to rewrite an anchor.
 
 **Mechanism:** `node:crypto` `generateKeyPairSync('ed25519')`
 (`eventSigningKeyPair`, `src/signing-keys.ts`); `signEventBody` /
 `verifyEventSignature` over the
 canonical body (`src/events.ts`); the signing key set is independent of the HMAC
-capability signing key (ADR-002, ADR-004). v2 bundles and checkpoints sign
-`canonicalJson(body)` with every algorithm in `body.signatureSuite`
-(`signSignatureMap`) and store only base64 signatures; `verifySignatureMap`
-requires the signature map keys to equal the suite, a public key per entry, and
-the verifier floor from `AISL_REQUIRED_SIGNATURES` (default `ml-dsa-87`). Public
+capability signing key (ADR-002, ADR-004). v2 bundles, v2 checkpoints, and v3
+checkpoints sign `canonicalJson(body)` with every algorithm in
+`body.signatureSuite` (`signSignatureMap`) and store only base64 signatures;
+`verifySignatureMap` requires the signature map keys to equal the suite, a
+public key per entry, and the verifier floor from `AISL_REQUIRED_SIGNATURES`
+(default `ml-dsa-87`). A v3 checkpoint body adds `merkleRoot`, `batchFromSeq`,
+`batchToSeq`, and `leafCount`; `src/merkle.ts` implements RFC 6962 leaves
+(`SHA-256(0x00 || eventHash)`), internal nodes (`SHA-256(0x01 || left ||
+right)`), and audit paths. `verifyCheckpoint` recomputes the root from the
+batch events, so a re-signed wrong root fails. `createInclusionEvidence` /
+`verifyInclusionEvidence` (`src/anchors.ts`) build and check the per-event
+proofs; a proof from another batch, a tampered event, a missing proof, or a
+wrong root fails. Public
 keys are distributed via `eventPublicKeys()` (`src/signing-keys.ts`) or the
 `EVENT_SIGNING_PUBLIC_KEY_PEM` / `EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM` vars.
 
@@ -755,7 +771,9 @@ shared via KMS or HSM (future work); today the keys are in process memory and
 are not durable across restarts unless the PEM env vars are set. The ML-DSA
 private key is never generated implicitly for a production write: a missing key
 throws before signing unless the caller explicitly allows an ephemeral key for
-a demo.
+a demo. The Merkle batch is capped at 1,000 events and keeps the most recent
+window when a longer interval elapses; the inclusion artifact is only as fresh
+as the checkpoint it carries.
 
 **Evidence:** M3 test suite (21 cases) - `tampering with an event field breaks
 the signature`, `a signature produced by the wrong key is rejected`, `a bundle
@@ -767,26 +785,36 @@ and extra entries, corrupt signatures, cross-body replay, the verifier floor,
 missing keys, suite env parsing, and the runtime floor.
 `tests/signing-keys.test.ts` (6 cases) covers derivation, partial build
 material, the no-ephemeral ML-DSA rule, no generation on the public path, cache
-reset, and no key material in artifacts or errors.
+reset, and no key material in artifacts or errors. `tests/m19-merkle-inclusion.test.ts`
+(28 cases) covers the RFC 6962 shape against hand-computed roots, every proof
+for batch sizes 1..17, a 1,000-leaf batch, a re-signed wrong root, a moved
+batch window, a chained v3 checkpoint, a same-head empty batch, v2/v1
+readability, tampered events, foreign proofs, missing/duplicate/mis-indexed
+proofs, slice verification, and anchored pass-through.
 
 **Test:** `tests/m3-evidence-hardening.test.ts`;
-`tests/m18-signature-suite.test.ts`; `tests/signing-keys.test.ts`.
+`tests/m18-signature-suite.test.ts`; `tests/signing-keys.test.ts`;
+`tests/m19-merkle-inclusion.test.ts`.
 
 **Known limitations:** per-event signatures are Ed25519-only, and the
-`AuditExport` shape is Ed25519-only; neither is the v2 bundle. A verifier that
-supplies only an Ed25519 key cannot check the ML-DSA half and is refused with
-`missing-public-key`. Two keys in one process are not two trust domains: one
-signing host holds both private keys until key custody is split. There are no
-key IDs in 0.2.0, so rotation is a flag day: re-sign or re-export artifacts
-under the new key set. KMS-backed key custody, key IDs, and signed-key bundles
-are HARD-stage items.
+`AuditExport` shape is Ed25519-only; neither is the v2 bundle (ticket 27,
+ADR-047: an export is a query response, not an evidence artifact). A verifier
+that supplies only an Ed25519 key cannot check the ML-DSA half and is refused
+with `missing-public-key`. Two keys in one process are not two trust domains:
+one signing host holds both private keys until key custody is split. A v3
+checkpoint proves inclusion only for its batch window (at most the most recent
+1,000 events); older events are bound by the hash chain and the signed head,
+not directly by that root. There are no key IDs in 0.2.0, so rotation is a flag
+day: re-sign or re-export artifacts under the new key set. KMS-backed key
+custody, key IDs, and signed-key bundles are HARD-stage items.
 
 **Residual risk:** both algorithms broken, or both private keys held. A signing
 key in process memory without hardware backing is exposed to any attacker with
 host access at the moment of signing. A break of Ed25519 alone does not forge a
-v2 bundle or checkpoint, and a break of ML-DSA-87 alone does not either; the
-current node floor check and the required-suite floor keep a one-algorithm
-downgrade from being accepted silently. Production: HSM/TPM (HARD stage).
+v2 bundle, a v3 checkpoint, or an inclusion proof, and a break of ML-DSA-87
+alone does not either; the current node floor check and the required-suite
+floor keep a one-algorithm downgrade from being accepted silently. Production:
+HSM/TPM (HARD stage).
 
 ---
 
@@ -832,11 +860,14 @@ records without cross-tenant leakage. Any audit query or export requires an
 authenticated principal, an explicit capability granting `query.audit` on the
 synthetic `audit-log:<tenantId>` resource, and a matching policy allow rule.
 Tenant scope is derived strictly from the authenticated principal; cross-tenant
-queries fail closed (`tenant-mismatch`). Exported bundles preserve Ed25519
-signatures and event hashes for offline `verifyBundle()` verification. The
-`AuditExport` shape is Ed25519-only and is not the v2 bundle: it verifies only
-with `allowLegacy: true` plus an Ed25519 key, and the default refuses it with
-`legacy-refused`.
+queries fail closed (`tenant-mismatch`). The `AuditExport` shape is a query
+response, **not an evidence artifact**: it preserves Ed25519 signatures and
+event hashes for offline inspection, but it is Ed25519-only, carries no v2
+bundle suite, no Merkle root, and no inclusion proof, and verifies only with
+`allowLegacy: true` plus an Ed25519 key (the default refuses with
+`legacy-refused`). Court/incident-grade export is the v2 portable bundle
+(`EventLog.bundle()`), optionally with an `asl-evidence-inclusion` artifact for
+per-event Merkle proofs (ticket 27, ADR-047).
 
 **Mechanism:** `AuditQueryService` (`src/audit-query.ts`) validates service-side
 query bounds (limit ≤ 1000, offset ≥ 0; time range ≤ 90 days when both bounds
@@ -880,9 +911,14 @@ completeness, SQLite parity, and sealed content confidentiality.
 **Known limitations:** in-process query only; multi-node audit aggregation and
 distributed query federation are H13. Sealed outputs stay sealed; plaintext
 inspection requires a separate `evidence.decrypt` authorization. The
-`AuditExport` artifact is Ed25519-only and is not upgraded by this claim: the
-v2 both-algorithm guarantee belongs to the portable bundle (Claim 8/19), not to
-an audit export. The
+`AuditExport` artifact is deliberately deprecated as evidence and is not
+upgraded by this claim: it stays Ed25519-only, with no v2 suite and no Merkle
+proof. The evidence artifact is the v2 portable bundle plus an
+`asl-evidence-inclusion` artifact (ticket 27, ADR-047), not the query result.
+The `asl-incident-bundle` from `incident preserve` is a separate artifact with
+its own type, version, and digest; it remains an Ed25519-only evidence
+artifact, and extending it with inclusion evidence is follow-up work.
+The
 `audit.export`-implied-by-`query.audit` rule is encoded in two code sites
 (`verifyCapability` and the PDP candidate filter); a future third audit action
 must be handled in both, or the rule factored into one shared helper.
@@ -2162,7 +2198,11 @@ the bundle head is tail truncation, two sources disagreeing at one seq is a
 reported fork, and a bundle head no source anchors fails closed as
 `unanchored`. A signed checkpoint binds `(seq, headHash)` and chains to its
 predecessor; it refuses a truncated chain, a rewritten event at the bound seq,
-a broken chain link, a same-seq fork, and a bad signature. A v2 checkpoint
+a broken chain link, a same-seq fork, and a bad signature. A v3 checkpoint
+additionally signs an RFC 6962 Merkle root over its batch of event hashes, so
+each batch event has an inclusion proof against that root
+(`asl-evidence-inclusion`); per-event inclusion is Merkle-bound under one
+post-quantum signature per batch, not per-event ML-DSA. A v2 checkpoint
 carries the Ed25519 + ML-DSA-87 suite and every entry must verify; its digest
 covers the full artifact, so the previous checkpoint's signatures are bound
 into the chain (Claim 8 owns the mechanism detail). A v1 checkpoint is legacy
@@ -2178,6 +2218,10 @@ update/delete path exists at any storage layer.
 env-only bearer token never logged; `parseAnchorLines`,
 `verifyAnchoredEvidence`, `createCheckpoint`/`verifyCheckpoint` signed with the
 existing event key set (v2: Ed25519 + ML-DSA-87, suite in the signed body;
+v3: the same suite plus `merkleRoot`/`batchFromSeq`/`batchToSeq`/`leafCount`;
+`createInclusionEvidence`/`verifyInclusionEvidence`),
+`src/merkle.ts` (RFC 6962 leaf/node hashing and audit paths over
+`node:crypto` SHA-256 only; `MAX_MERKLE_BATCH` = 1,000),
 `fetchWitnessHeads` shape-validates the witness response
 and never echoes its body). `src/events.ts` fans every append out to the
 configured sinks (a throwing sink is wrapped) and reports timestamp
@@ -2216,6 +2260,11 @@ verifying, a re-signed truncation detected, a fork detected, and a hold
 surviving a ledger rebuild (demo exits 0).
 
 **Test:** `tests/h11-tamper-evident-evidence.test.ts`;
+`tests/m19-merkle-inclusion.test.ts` (28 cases: RFC 6962 shape, every proof at
+batch sizes 1..17, a 1,000-leaf batch, re-signed wrong root, moved batch
+window, chained v3, same-head empty batch, v2/v1 readability, tampered events,
+foreign proofs, missing/duplicate proofs, slice verification, anchored
+pass-through);
 `tests/h8-cross-tenant-probe.test.ts` (the retention row); full gate at the
 time of that milestone: 716 tests / 695 pass / 0 fail / 21 Postgres-mode skips.
 
@@ -2223,9 +2272,12 @@ time of that milestone: 716 tests / 695 pass / 0 fail / 21 Postgres-mode skips.
 internally but is reported `unanchored` — external corroboration is only as
 good as what the verifier is given. Checkpoints verify the **full dense chain
 from seq 0**; a tenant slice must be anchored per-event (slice bundles verify
-with `contiguous: false` semantics via `verifyBundle`). A v1 checkpoint is
-legacy and refused without `allowLegacy: true`; the v2 dual-algorithm mechanism
-and its residual are Claim 8's. The HTTP witness
+with `contiguous: false` semantics via `verifyBundle`). A v3 checkpoint's
+inclusion proofs cover only its batch window (the most recent 1,000 events
+when a longer interval elapses); events outside the window are bound by the
+hash chain to the signed head, not directly by the root. A v1 checkpoint is
+legacy and refused without `allowLegacy: true`; the v2/v3 dual-algorithm
+mechanism and its residual are Claim 8's. The HTTP witness
 protocol has no paging above 100,000 heads (`ponytail:` upgrade path named).
 Publication is best-effort: a witness outage reduces granularity and a queue
 overflow drops the oldest points (counted). Clock anomalies are reported, not

@@ -59,15 +59,16 @@ provable by `npm test`. Recommended order and reasoning:
 
 ## What exists
 
-TypeScript foundation on Node 24.18.0, ~18,100 lines of source across 62 modules
+TypeScript foundation on Node 24.18.0, ~18,800 lines of source across 65 modules
 (comments and blanks included)
 (`src/`: `ingestion.ts`, `git-reader.ts`, `supply-chain.ts`,
 `rest-anchors.ts`, `updates.ts`, `incident.ts`, `health.ts`, `anchors.ts`,
-`signature-suite.ts`, `signing-keys.ts`,
+`signature-suite.ts`, `signing-keys.ts`, `merkle.ts`,
 `retention.ts`, `adversarial.ts`, `policy-analysis.ts`, and
-`incident-store-pg.ts` are the latest additions), 933 tests
-(`tests/`, `security-tests/`; 910 pass, 23 Postgres-mode tests skip cleanly
-without `DATABASE_URL`; 947/947 pass with a disposable Postgres 16), a 12-case attack
+`incident-store-pg.ts` are the latest additions), 961 tests
+(`tests/`, `security-tests/`; 939 pass, 22 Postgres-mode tests skip cleanly
+without `DATABASE_URL`; the full Postgres run is recorded under "What was
+tested"), a 12-case attack
 corpus (`security-attacks/`), legitimate-task fixtures and a document corpus
 (`security-fixtures/`), three policy fixtures (`tests/fixtures/policy/`), five
 threat models (`threat-models/`), a measured benchmark (`benchmarks/results.json`),
@@ -99,17 +100,21 @@ Dev dependencies: `typescript`, `@types/node`.
   reuse is denied.
 - **IdP outage degraded mode (M2):** Distinct `denyReason: 'idp-unavailable'`
   and operator-visible health status via `getIdPHealth()`.
-- **Evidence hardening (M3, M18):** per-event Ed25519 signatures, head-hash
+- **Evidence hardening (M3, M18, M19):** per-event Ed25519 signatures, head-hash
   anchor file, append-only SQLite enforcement (`BEFORE UPDATE/DELETE` triggers),
   offline `verifyBundle()` that operates on the exported bundle without
   database access. V2 bundles and checkpoints carry one signed suite,
   defaulting to Ed25519 + ML-DSA-87, and every entry must verify; the verifier
-  floor is `AISL_REQUIRED_SIGNATURES` (default `ml-dsa-87`). V1 artifacts are
+  floor is `AISL_REQUIRED_SIGNATURES` (default `ml-dsa-87`). V3 checkpoints add
+  an RFC 6962 Merkle root over at most 1,000 event hashes and
+  `asl-evidence-inclusion` carries one proof per batch event, so per-event
+  inclusion is Merkle-bound under one post-quantum signature per batch (ticket
+  27, ADR-047). V1 artifacts are
   legacy and require `allowLegacy: true`. The EventLog class exposes only
   `append`, `all`,
   `forTenant`, `verify`, `bundle`, `anchor`, `flushAnchors`, and `close`: no
   update or delete methods. (`src/events.ts`, `src/signature-suite.ts`,
-  `src/signing-keys.ts`.)
+  `src/signing-keys.ts`, `src/merkle.ts`.)
 - **Capability revocation (M4):** `AuthorizationService.revoke(capabilityId, reason)`
   adds the id to an in-memory revocation set; the next `authorize()` call returns
   `deny` with `denyReason: 'capability-revoked'`. In-process propagation is
@@ -442,29 +447,34 @@ Dev dependencies: `typescript`, `@types/node`.
   `unanchored: true` — never silently anchored. `createCheckpoint` signs an
   `asl-anchor-checkpoint` with the existing event key; `verifyCheckpoint`
   refuses truncation, rewrite (even by a host attacker who re-signs the whole
-  chain), broken chaining, same-seq forks, and bad signatures. The operator
+  chain), broken chaining, same-seq forks, and bad signatures. A v3
+  checkpoint signs an RFC 6962 Merkle root over its batch; `evidence prove`
+  writes the signed checkpoint plus one inclusion proof per batch event. The
+  operator
   holds it off-host (H11's "store the runtime cannot rewrite", no live service
   required). Timestamp regressions are reported as non-fatal anomalies;
   witness records carry the witness clock. `src/retention.ts` records legal
   holds as signed `evidence.hold`/`evidence.release` events
   (`RetentionLedger`, replayed from the log, tenant-bound); retention itself
   is structural: no update/delete path at any layer. CLI:
-  `node src/cli.ts evidence status|checkpoint|verify|witness|hold|release`
+  `node src/cli.ts evidence status|checkpoint|prove|verify|witness|hold|release`
   (+ `npm run evidence:status`).
 - Typecheck: clean (`npx tsc --noEmit`).
 
 ## What was tested
 
-All 933 tests run without `DATABASE_URL` (910 green; 23 Postgres-mode tests
+All 961 tests run without `DATABASE_URL` (939 green; 22 Postgres-mode tests
 skip). On 2026-12-03 the Postgres suites ran live on a disposable Postgres 16
-container: 947 tests, 947 pass, 0 skip. Coverage of the
-twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, M16, M17, M18, H1, H10, H12, H13, H15, H2, H8, H11:
+container (serial, `--test-concurrency=1`): 975 tests, 974 pass, 0 fail, 1
+environment skip (the pg_dump rehearsal needs `RESTORE_DATABASE_URL`).
+Coverage of the
+twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, M16, M17, M18, M19, H1, H10, H12, H13, H15, H2, H8, H11:
 
 1 no capability -> deny (3) | 2 model cannot mint (3) | 3 document cannot
 mint (2) | 4 tool cannot expand (2) | 5 expiry (2) | 6 attenuation (4) | 7
 decisions logged (2) | 8 tamper-evidence (5) | 9 tenant isolation (3) | 10
 network (3) | 11 secrets (2) | 12 fail closed (3) | **13 no unauthenticated
-principal (6)** | **M3 signatures/anchor/offline (21)** | **M18 signature suite (19)** | **signing keys (6)** | **M4 authorization
+principal (6)** | **M3 signatures/anchor/offline (21)** | **M18 signature suite (19)** | **M19 Merkle inclusion (28)** | **signing keys (6)** | **M4 authorization
 lifecycle (13)** | **M5 hierarchical matching (19)** | **M6 audit query + export (29)**
 | **M7 policy testing framework (12)** | **M8 reliability layer + R1-R3 (26)**
 | **M9 guard follow-ups + drift closure (26)** | **M10 assurance-target gate (5)**
@@ -510,9 +520,15 @@ reproducible (audit ticket 17):
 - v2 anchor cost at 1,000 events (one run, 2026-12-03, Node 24.18.0):
   benchmark event count 2,565; v2 bundle 552,452 bytes; bundle sign 8.371 ms;
   bundle verify 82.82 ms; checkpoint sign 0.862 ms; checkpoint verify 0.484 ms;
-  both artifacts verified. Phase 2 (per-event ML-DSA or a Merkle batch root)
-  is triggered by event volume above 10,000 events/day or the first deployment
-  that needs per-event provenance, whichever comes first.
+  both artifacts verified.
+- v3 Merkle batch at 1,000 events (one run, 2026-12-03, Node 24.18.0): 1,000
+  leaves and 1,000 inclusion proofs, max proof path 10 siblings; 319,488 raw
+  sibling bytes (about 320 per proof), 780,709 bytes of proof JSON, a
+  787,461-byte `asl-evidence-inclusion` artifact; inclusion build 12.295 ms,
+  verify 28.111 ms, valid. v3 checkpoint sign 5.775 ms, verify 4.713 ms (the
+  tree rebuild is included); the v2 bundle is unchanged at 552,452 bytes.
+  Per-event inclusion is Merkle-bound under one Ed25519 + ML-DSA-87 signature
+  per batch (ticket 27, ADR-047); per-event signatures stay Ed25519.
 
 These numbers describe a 12-case corpus written by the same person who wrote the
 code. They are not evidence of security against a competent adversary.
@@ -653,11 +669,13 @@ Ordered by severity.
     deployment territory: the reverse proxy owns request rate limits).
 16. **Per-event signatures remain Ed25519.** The v2 dual-algorithm guarantee
     covers the portable bundle, checkpoint, build manifest, update descriptor,
-    and rollback grant, not bare events or `AuditExport`. The trigger for the
-    per-event decision (ML-DSA per event or a Merkle batch root signed per
-    checkpoint) is event volume above 10,000 events/day or the first deployment
-    that needs per-event provenance, whichever comes first. The measured 1,000-event v2 bundle is in the
-    benchmark (`evidence.v2Anchor`).
+    and rollback grant, not bare events or `AuditExport`. Per-event *inclusion*
+    is now Merkle-bound in the v3 checkpoint (ticket 27, ADR-047): one signed
+    RFC 6962 root per batch, one proof per event, one Ed25519 + ML-DSA-87
+    signature per batch. The remaining trigger is per-event ML-DSA *signatures*
+    (10,000 events/day or a deployment that needs a per-event post-quantum
+    signature); the measured 1,000-event cost is in the benchmark
+    (`evidence.v2Anchor`, `evidence.merkleAnchor`).
 
 ## What M2 closed
 

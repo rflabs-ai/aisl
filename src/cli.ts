@@ -95,12 +95,15 @@ import {
   chainKeyRefusal,
   checkpointDigest,
   createCheckpoint,
+  createInclusionEvidence,
   fetchWitnessHeads,
   parseAnchorLines,
   verifyAnchoredEvidence,
   verifyCheckpoint,
+  verifyInclusionEvidence,
   witnessHeadsToAnchorContent,
   type EvidenceCheckpoint,
+  type EvidenceInclusion,
 } from './anchors.ts';
 import { RetentionLedger } from './retention.ts';
 import {
@@ -1018,6 +1021,27 @@ async function demo(): Promise<void> {
       );
       h11Check(verified.valid);
 
+      const inclusion = createInclusionEvidence(h11Events, checkpoint);
+      const inclusionCheck = verifyInclusionEvidence(inclusion, h11Events, { publicKeys: demoEventPublic });
+      line(
+        'per-event merkle inclusion',
+        inclusionCheck.valid ? 'VERIFIED' : 'FAIL',
+        `${inclusionCheck.proofCount} proofs, one Ed25519 + ML-DSA-87 signature per batch`,
+      );
+      h11Check(inclusionCheck.valid);
+
+      const inclusionTampered = verifyInclusionEvidence(
+        inclusion,
+        resignChain(h11Events.slice(0, 4).map((event, i) => (i === 1 ? { ...event, metadata: { note: 'demo rewrite' } } : event))),
+        { publicKeys: demoEventPublic },
+      );
+      line(
+        'inclusion proof vs rewritten event',
+        inclusionTampered.valid ? 'FAIL' : 'DETECTED',
+        inclusionTampered.errors[0] ?? 'not detected',
+      );
+      h11Check(!inclusionTampered.valid);
+
       const rewritten = resignChain(h11Events.slice(0, 4));
       const selfCheck = verifyBundle(bundleFromEvents(rewritten, { privateKeys: demoEventPrivate }), { publicKeys: demoEventPublic });
       const caught = verifyCheckpoint(checkpoint, rewritten, { publicKeys: demoEventPublic });
@@ -1266,6 +1290,28 @@ async function benchmark(): Promise<void> {
   const checkpointVerifyStart = performance.now();
   const measuredCheckpointCheck = verifyCheckpoint(measuredCheckpoint, anchorEvents, { publicKeys: anchorPublic });
   const checkpointVerifyMs = anchorRound(performance.now() - checkpointVerifyStart);
+
+  // ADR-047: one Merkle root per batch, one proof per event. Measures the
+  // ticket-27 cost at the 1,000-event batch cap, raw and JSON-encoded.
+  if (measuredCheckpoint.version !== 3) throw new Error('the benchmark requires a v3 checkpoint');
+  const inclusionBuildStart = performance.now();
+  const measuredInclusion = createInclusionEvidence(anchorEvents, measuredCheckpoint);
+  const inclusionBuildMs = anchorRound(performance.now() - inclusionBuildStart);
+  const inclusionVerifyStart = performance.now();
+  const measuredInclusionCheck = verifyInclusionEvidence(measuredInclusion, anchorEvents, { publicKeys: anchorPublic });
+  const inclusionVerifyMs = anchorRound(performance.now() - inclusionVerifyStart);
+  const rawSiblingBytes = measuredInclusion.proofs.reduce((sum, proof) => sum + proof.path.length * 32, 0);
+  const merkleAnchor = {
+    leaves: measuredCheckpoint.leafCount,
+    proofCount: measuredInclusion.proofs.length,
+    maxProofPath: measuredInclusion.proofs.reduce((max, proof) => Math.max(max, proof.path.length), 0),
+    rawSiblingBytes,
+    proofJsonBytes: Buffer.byteLength(JSON.stringify(measuredInclusion.proofs), 'utf8'),
+    artifactBytes: Buffer.byteLength(JSON.stringify(measuredInclusion), 'utf8'),
+    inclusionBuildMs,
+    inclusionVerifyMs,
+    inclusionValid: measuredInclusionCheck.valid,
+  };
   anchorStore.close();
   const v2Anchor = {
     events: anchorEvents.length,
@@ -1274,6 +1320,7 @@ async function benchmark(): Promise<void> {
     bundleSignMs,
     bundleVerifyMs,
     bundleValid: measuredBundleCheck.valid,
+    checkpointVersion: measuredCheckpoint.version,
     checkpointSignMs,
     checkpointVerifyMs,
     checkpointValid: measuredCheckpointCheck.valid,
@@ -1334,6 +1381,7 @@ async function benchmark(): Promise<void> {
       legitimateResponsesNonDelivered,
       honestCorpusSessions: HONEST_SESSIONS,
       v2Anchor,
+      merkleAnchor,
     },
     corpus: {
       documents: corpus.length,
@@ -2185,7 +2233,8 @@ async function evidenceCommand(): Promise<void> {
   const usage = (): void => {
     console.error('  usage: evidence status');
     console.error('         evidence checkpoint [outPath] [previousCheckpointPath]');
-    console.error('         evidence verify <bundlePath> [anchorPath] [checkpointPath] [--allow-legacy]');
+    console.error('         evidence prove <bundlePath> <checkpointPath> [outPath]');
+    console.error('         evidence verify <bundlePath> [anchorPath] [checkpointOrInclusionPath] [--allow-legacy]');
     console.error('         evidence witness <url> [anchorPath]');
     console.error('         evidence hold <tenantId> <fromSeq> <toSeq> <reason...>');
     console.error('         evidence release <holdSeq> <reason...>');
@@ -2239,7 +2288,36 @@ async function evidenceCommand(): Promise<void> {
       writeFileSync(outPath, `${JSON.stringify(checkpoint, null, 2)}\n`, 'utf8');
       await world.eventLog.flushAnchors();
       line('evidence checkpoint', 'SIGNED', `head seq ${checkpoint.seq}, digest ${checkpointDigest(checkpoint).slice(0, 19)}...`);
+      if (checkpoint.version === 3) {
+        line(
+          'merkle batch (RFC 6962)',
+          'SIGNED',
+          `seqs ${checkpoint.batchFromSeq}..${checkpoint.batchToSeq} (${checkpoint.leafCount} leaves), root ${checkpoint.merkleRoot.slice(0, 19)}...`,
+        );
+      }
       console.log(`  artifact: ${outPath} — move it off this host; it is the external witness`);
+      return;
+    }
+
+    if (sub === 'prove') {
+      const bundlePath = process.argv[4] ?? '';
+      const checkpointPath = process.argv[5] ?? '';
+      const outPath = process.argv[6] ?? join(ROOT, 'artifacts', 'evidence-inclusion.json');
+      if (!bundlePath || !checkpointPath) return usage();
+      const parsed = JSON.parse(readFileSync(bundlePath, 'utf8')) as { events?: unknown };
+      if (!Array.isArray(parsed.events)) throw new Error('bundle JSON has no events array');
+      const checkpoint = JSON.parse(readFileSync(checkpointPath, 'utf8')) as EvidenceCheckpoint;
+      const inclusion = createInclusionEvidence(parsed.events as SecurityEvent[], checkpoint);
+      const verified = verifyInclusionEvidence(inclusion, parsed.events as SecurityEvent[], {
+        publicKeys: eventPublicKeys(),
+      });
+      if (!verified.valid) throw new Error(`inclusion evidence failed self-verification: ${verified.errors.join('; ')}`);
+      const artifactJson = `${JSON.stringify(inclusion, null, 2)}\n`;
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, artifactJson, 'utf8');
+      line('inclusion evidence', 'SIGNED', `${inclusion.proofs.length} proofs against the checkpoint merkleRoot`);
+      line('artifact size', 'BYTES', `${Buffer.byteLength(artifactJson, 'utf8')}`);
+      console.log(`  artifact: ${outPath} (verified against the signed checkpoint, not trusted by itself)`);
       return;
     }
 
@@ -2253,16 +2331,24 @@ async function evidenceCommand(): Promise<void> {
       const sources = anchorPath
         ? [{ name: 'anchor-file', content: readFileSync(anchorPath, 'utf8') }]
         : [];
-      const checkpoint: EvidenceCheckpoint | undefined = checkpointPath
-        ? (JSON.parse(readFileSync(checkpointPath, 'utf8')) as EvidenceCheckpoint)
-        : undefined;
+      let checkpoint: EvidenceCheckpoint | undefined;
+      let inclusion: EvidenceInclusion | undefined;
+      if (checkpointPath) {
+        const parsed = JSON.parse(readFileSync(checkpointPath, 'utf8')) as { type?: unknown };
+        if (parsed.type === 'asl-evidence-inclusion') {
+          inclusion = parsed as EvidenceInclusion;
+        } else {
+          checkpoint = parsed as EvidenceCheckpoint;
+        }
+      }
       const result = verifyAnchoredEvidence(readFileSync(bundlePath, 'utf8'), {
         sources,
         publicKeys: eventPublicKeys(),
         allowLegacy,
         ...(checkpoint ? { checkpoint } : {}),
+        ...(inclusion ? { inclusion } : {}),
       });
-      heading('EVIDENCE VERIFY (H11, ADR-031)');
+      heading('EVIDENCE VERIFY (H11, ADR-031; ADR-047)');
       line('bundle chain + signatures', result.bundle.valid ? 'VALID' : 'INVALID', `${result.bundle.eventCount} events`);
       line(
         'artifact class',
@@ -2279,6 +2365,15 @@ async function evidenceCommand(): Promise<void> {
       if (result.fork) line('anchor fork', 'DETECTED', `seq ${result.fork.seq}: ${result.fork.hashes.map((h) => `${h.source}=${h.headHash.slice(0, 12)}...`).join(' vs ')}`);
       if (checkpoint && result.checkpoint) {
         line('checkpoint', result.checkpoint.valid ? 'VALID' : 'INVALID', result.checkpoint.errors.join('; ') || `bound at seq ${checkpoint.seq}`);
+      }
+      if (inclusion && result.inclusion) {
+        const hadBatch = inclusion.checkpoint.batchToSeq >= inclusion.checkpoint.batchFromSeq;
+        line(
+          'merkle inclusion',
+          result.inclusion.valid ? 'VALID' : 'INVALID',
+          result.inclusion.errors.join('; ')
+            || `${result.inclusion.proofCount} proofs, root over seqs ${inclusion.checkpoint.batchFromSeq}..${inclusion.checkpoint.batchToSeq}${hadBatch ? '' : ' (empty batch)'}`,
+        );
       }
       if (result.bundle.timestampAnomalies.length > 0) {
         line('timestamp anomalies', 'REPORTED', `${result.bundle.timestampAnomalies.length} regression(s) — inspect, not fatal`);

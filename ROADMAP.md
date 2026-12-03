@@ -173,9 +173,13 @@ residual risk, as required. Status markers apply: **[DONE]** / **[NEXT]** / **[ 
   Stage 2 items. **Crypto-agility [DONE, 0.2.0]** (ADR-046; tickets 24/25) -
   every new bundle, checkpoint, build manifest, update descriptor, and rollback
   grant carries one Ed25519 + ML-DSA-87 suite and requires every entry; the
-  Node floor is 24.18.0; v1 artifacts are legacy behind `allowLegacy`. Per-event
-  ML-DSA is deferred to phase 2 (10,000 events/day or the first deployment
-  that needs per-event provenance).
+  Node floor is 24.18.0; v1 artifacts are legacy behind `allowLegacy`. **Merkle
+  per-event inclusion [DONE]** (ADR-047; ticket 27) - v3 checkpoints bind an
+  RFC 6962 Merkle root over at most 1,000 event hashes and
+  `asl-evidence-inclusion` carries one proof per batch event, so per-event
+  inclusion is one post-quantum signature per batch. Per-event ML-DSA
+  *signatures* remain deferred (10,000 events/day or the first deployment that
+  needs a per-event post-quantum signature).
 
   **Working order (agreed 2026-10-12).** **H14** (continuous adversarial
   evaluation) and **H3** (policy adversarial) run first and in parallel —
@@ -491,7 +495,12 @@ event-signing key (no new key, no new authority); `verifyCheckpoint` refuses
 truncation, rewrite (even by a host attacker who re-signs the whole chain),
 broken checkpoint chaining, same-seq forks, and bad signatures — the operator
 takes the file off-host, satisfying the "store the runtime cannot rewrite"
-assumption with no live service. The M17 `AnchorRegistry` rehydrates accepted
+assumption with no live service. A v3 checkpoint (ADR-047) additionally signs
+an RFC 6962 Merkle root over at most 1,000 event hashes;
+`createInclusionEvidence` emits that signed checkpoint plus one proof per batch
+event and `verifyInclusionEvidence` binds each event to the signed root, so
+per-event inclusion needs one post-quantum signature per batch. The M17
+`AnchorRegistry` rehydrates accepted
 heads from `anchor.register` events (the in-memory marker is closed). Timestamp
 regressions are reported as non-fatal anomalies and witness records carry the
 witness clock; the hash chain and signatures remain the controls. Retention is
@@ -499,7 +508,7 @@ structural — no update/delete path at any layer — and legal holds are signed
 `evidence.hold`/`evidence.release` events in `src/retention.ts`
 (`RetentionLedger`, rehydrated from the log, tenant-bound: a principal may only
 hold its own tenant). CLI: `node src/cli.ts evidence
-status|checkpoint|verify|witness|hold|release` (+ `npm run evidence:status`).
+status|checkpoint|prove|verify|witness|hold|release` (+ `npm run evidence:status`).
 Tests-first suite: `tests/h11-tamper-evident-evidence.test.ts` (39: 35 at the
 milestone + 4 audit-follow-up cases) + the H8
 probe's new `retention-ledger-tenancy` row (23 cases now). Zero new runtime

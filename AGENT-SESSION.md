@@ -24,6 +24,65 @@ was left, and what the next session should pick up.
 
 ---
 
+### SESSION 51 - 2026-12-03 - opencode/merkle-batch-root (ticket 27)
+
+**Did:**
+- Implemented ticket 27 (ADR-047). New `src/merkle.ts`: RFC 6962 leaf
+  (`SHA-256(0x00 || eventHash)`), internal node (`SHA-256(0x01 || left ||
+  right)`), split at the largest power of two, memoized tree per batch, and
+  audit-path verification. `node:crypto` SHA-256 only; no runtime dependency.
+- `src/anchors.ts`: `EvidenceCheckpointV3` adds `merkleRoot`, `batchFromSeq`,
+  `batchToSeq`, `leafCount`. `createCheckpoint` defaults to v3; the batch is
+  every event since the previous checkpoint, capped at the most recent 1,000
+  leaves; a same-head re-checkpoint has an empty batch and the RFC 6962
+  empty-tree root. `verifyCheckpoint` recomputes the root from the chain.
+  Added `verifyCheckpointBare`, `EvidenceInclusion` (`asl-evidence-inclusion`),
+  `createInclusionEvidence`, `verifyInclusionEvidence`, and
+  `verifyAnchoredEvidence({ inclusion })`.
+- `src/cli.ts`: `evidence prove <bundle> <checkpoint> [out]` writes the
+  inclusion artifact; `evidence verify` auto-detects it by `type`; `evidence
+  checkpoint` prints the batch; demo section 24 verifies inclusion and catches
+  a rewritten event; benchmark records `evidence.merkleAnchor`.
+- Resolved `AuditExport`: deprecated as an evidence artifact (JSDoc, Claim 21,
+  DEPLOYMENT). The v2 bundle plus the inclusion artifact is the evidence
+  export. Ticket 27 carries the decision section.
+- Docs: ADR-047; Claims 19, 21, 39; THREAT_MODEL evidence row; TM-004; README,
+  DEPLOYMENT, CURRENT_STATE, ROADMAP, CHANGELOG (Unreleased), tickets 24/27.
+- Tests: `tests/m19-merkle-inclusion.test.ts` (28 cases). h11's two v2-specific
+  cases now pin `version: 2`; v3 is the default elsewhere.
+
+**Left:**
+- Per-event ML-DSA *signatures* remain open (trigger: 10,000 events/day or the
+  first deployment that needs a per-event post-quantum signature). Inclusion is
+  Merkle-bound; bare events are still Ed25519.
+- Events older than a v3 checkpoint's batch window are chain-bound to the
+  signed head, not directly root-bound. The window is explicit in the claims.
+- No package release is cut for this work; `main` is ahead of tag `v0.2.0`.
+  A release will need a new manifest on the final tree (ticket 26 order).
+- `tickets/28-*` through `32-*`, `HANDOFF.md`, and `egm.json` were untracked
+  before this session and were not touched.
+
+**Next session should:**
+- Run `npm run typecheck && npm test`, then `npm run demo && npm run
+  benchmark`, and `node scripts/pack-release.mjs` before any release work.
+- For a release: commit the tree, bump the version, sign the manifest on the
+  clean index, then commit the manifest and sidecar (tickets 26 and 27).
+
+**Evidence:**
+- Gate without `DATABASE_URL`: 961 tests, 939 pass, 0 fail, 22 skips.
+  Typecheck clean.
+- `npm run demo`: exit 0; section 24 prints `VERIFIED per-event merkle
+  inclusion` (6 proofs) and `DETECTED inclusion proof vs rewritten event`.
+- `npm run benchmark`: SLO pass; 1,000 queued leaves, 1,000 proofs, max path
+  10, 319,488 raw sibling bytes, 780,709 proof JSON bytes, 787,461-byte
+  artifact; inclusion build 12.295 ms, verify 28.111 ms; v3 checkpoint sign
+  5.775 ms, verify 4.713 ms; valid.
+- Full Postgres run on the final tree (serial, disposable Postgres 16):
+  975 tests, 974 pass, 0 fail, 1 environment skip (the pg_dump rehearsal needs
+  `RESTORE_DATABASE_URL`). `tests/m19-merkle-inclusion.test.ts` alone: 28/28.
+
+---
+
 ### SESSION 50 - 2026-12-03 - opencode/ml-dsa-evidence-chain (0.2.0)
 
 **Did:**

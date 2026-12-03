@@ -4,6 +4,40 @@ All notable changes to `@kcpatt27/aisl`. Dates are release dates. The release
 state of record is `notes-vault/RELEASES.md`; this file summarizes the change
 set for each version.
 
+## Unreleased (post-0.2.0)
+
+See ADR-047 and ticket 27. No package release is cut by these changes.
+
+### Added
+
+- **v3 evidence checkpoints bind an RFC 6962 Merkle batch root.**
+  `createCheckpoint` now defaults to v3: the signed body adds `merkleRoot`,
+  `batchFromSeq`, `batchToSeq`, and `leafCount` over at most the most recent
+  1,000 events since the previous checkpoint. The Ed25519 + ML-DSA-87 suite is
+  unchanged. v2 checkpoints stay readable; v1 stays legacy behind
+  `allowLegacy`. `src/merkle.ts` uses `node:crypto` SHA-256 only.
+- **`asl-evidence-inclusion` gives every batch event an inclusion proof.**
+  `createInclusionEvidence` emits the signed checkpoint plus one
+  `{ seq, eventHash, index, path }` proof per batch event at about 320 raw
+  sibling bytes per proof; `verifyInclusionEvidence` recomputes each leaf,
+  walks the proof to the signed root, and refuses a tampered event, a foreign
+  proof, a wrong root, or a missing/duplicate/mis-indexed proof.
+  `verifyAnchoredEvidence` carries the verdict into the anchored result, and
+  the CLI adds `evidence prove` and accepts the artifact in `evidence verify`.
+- **`verifyCheckpoint` recomputes the v3 root** from the batch events, so a
+  host attacker who holds the signing keys and re-signs a wrong root still
+  fails.
+
+### Changed
+
+- **`AuditExport` is deprecated as an evidence artifact** (ticket 27). It
+  stays an authorized, tenant-scoped query response, Ed25519-only, and
+  `allowLegacy: true` is required to verify it. The evidence artifact is the
+  v2 portable bundle, optionally with the inclusion artifact.
+- **The benchmark records the v3 Merkle batch cost** at 1,000 events
+  (`evidence.merkleAnchor`): proof count, path length, raw and JSON proof
+  bytes, build and verify latency.
+
 ## 0.2.0 - 2026-12-03
 
 Breaking change, public package. See ADR-046 and

@@ -402,8 +402,12 @@ release flow is gate → sign → verify-before-start:
    `sha256-82000dc6b91ce08ffa0a9dbdb1d65ed8799069c1ac8f6a4ab86b94a30c926486`;
    `BUILD_SIGNING_IDENTITY = dev key 2026-09-29 + ml-dsa-87 2026-12-03`.
    This is the key used for the signed 0.2.0 build manifest. Custody: working
-   copy in gitignored `.build-keys/`; the durable encrypted copy is still
-   pending the same offline container as the Ed25519 key.
+   copy in gitignored `.build-keys/`; durable encrypted copy in
+   `F:\keys\aisl-0.2.0.hc` (VeraCrypt file container, AES, SHA-512, created
+   2026-12-03; passphrase in the password manager). The container holds both
+   the Ed25519 and ML-DSA-87 pairs and the public fingerprints. The 0.2.0
+   manifest binds the tagged tree (`da4fead`, tag `v0.2.0`); a later `main`
+   commit needs a new manifest to verify.
 5. **Residuals:** no transparency-log publication of the manifest/SBOM
    (H11/Stage-3); no CI enforcement in-repo; a coerced maintainer with
    repo-write can still land a reviewed PR - H10 raises the cost, it does not

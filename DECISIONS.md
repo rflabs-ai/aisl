@@ -3419,14 +3419,20 @@ though it is Ed25519-only and has no bundle suite.
    and the RFC 6962 empty-tree root, so a same-seq fork remains detectable.
 4. `createInclusionEvidence` emits `asl-evidence-inclusion`: the full signed
    v3 checkpoint plus one `{ seq, eventHash, index, path }` proof per batch
-   event. `verifyInclusionEvidence` verifies the checkpoint's suite, every
-   proof against the signed root, every supplied in-batch event's hash, the
-   head binding when the head event is supplied, and refuses a missing,
-   duplicate, or mis-indexed proof. `verifyAnchoredEvidence` accepts the
-   artifact and carries the verdict into the anchored result.
+   event. `verifyInclusionEvidence` verifies the checkpoint's suite, requires
+   one proof per signed leaf (a slice may supply fewer events, but the artifact
+   must carry every proof), verifies every proof against the signed root, every
+   supplied in-batch event's hash, the head binding when the head event is
+   supplied, and refuses a missing, duplicate, or mis-indexed proof.
+   `verifyAnchoredEvidence` accepts the artifact and carries the verdict into
+   the anchored result.
 5. `verifyCheckpoint` recomputes the Merkle root from the claimed batch events
    when the full chain is available, so a host attacker who holds the signing
-   keys and re-signs a wrong root still fails.
+   keys and re-signs a wrong root still fails. It also derives the expected
+   `batchFromSeq` from the previous checkpoint (or from 0 when the artifact
+   claims no predecessor) and refuses a re-signed shorter window. A checkpoint
+   that claims a predecessor but is verified without it cannot be checked for
+   the window start; the stated window is visible, not falsifiable.
 6. `AuditExport` is **deprecated as an evidence artifact**. It stays a
    tenant-scoped query response: Ed25519-only, no bundle suite, no Merkle root,
    no proofs, `allowLegacy: true` required. The evidence artifact is the v2
@@ -3449,6 +3455,9 @@ though it is Ed25519-only and has no bundle suite.
 - Events older than the most recent 1,000 are bound by the hash chain to the
   signed head, not directly by that checkpoint's root. The limitation is
   explicit in Claims 19 and 39 and TM-004.
+- A 0.2.0 reader refuses version 3, so verifiers must be upgraded before a
+  signer writes v3. The default flip ships in the next minor (0.3.0), not in
+  the 0.2.0 release. This repeats ADR-046's verifier-first rule.
 - `AuditExport` consumers that need post-quantum evidence must take the bundle.
   Extending the export was rejected rather than deferred, so no one assumes a
   future upgrade is coming.

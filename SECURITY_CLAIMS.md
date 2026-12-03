@@ -786,7 +786,7 @@ missing keys, suite env parsing, and the runtime floor.
 `tests/signing-keys.test.ts` (6 cases) covers derivation, partial build
 material, the no-ephemeral ML-DSA rule, no generation on the public path, cache
 reset, and no key material in artifacts or errors. `tests/m19-merkle-inclusion.test.ts`
-(28 cases) covers the RFC 6962 shape against hand-computed roots, every proof
+(33 cases) covers the RFC 6962 shape against hand-computed roots, every proof
 for batch sizes 1..17, a 1,000-leaf batch, a re-signed wrong root, a moved
 batch window, a chained v3 checkpoint, a same-head empty batch, v2/v1
 readability, tampered events, foreign proofs, missing/duplicate/mis-indexed
@@ -2260,7 +2260,7 @@ verifying, a re-signed truncation detected, a fork detected, and a hold
 surviving a ledger rebuild (demo exits 0).
 
 **Test:** `tests/h11-tamper-evident-evidence.test.ts`;
-`tests/m19-merkle-inclusion.test.ts` (28 cases: RFC 6962 shape, every proof at
+`tests/m19-merkle-inclusion.test.ts` (33 cases: RFC 6962 shape, every proof at
 batch sizes 1..17, a 1,000-leaf batch, re-signed wrong root, moved batch
 window, chained v3, same-head empty batch, v2/v1 readability, tampered events,
 foreign proofs, missing/duplicate proofs, slice verification, anchored

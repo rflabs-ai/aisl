@@ -724,12 +724,16 @@ interface CheckpointBatch {
  */
 function checkpointBatch(events: readonly SecurityEvent[], previous?: EvidenceCheckpoint): CheckpointBatch {
   const head = events.at(-1)!;
-  if (previous !== undefined && previous.seq > head.seq) {
-    throw new Error(`cannot create a checkpoint at seq ${head.seq} before the previous checkpoint at seq ${previous.seq}`);
+  if (previous !== undefined) {
+    if (!Number.isSafeInteger(previous.seq) || previous.seq < 0) {
+      throw new Error('cannot create a checkpoint from a previous checkpoint with an invalid seq');
+    }
+    if (previous.seq > head.seq) {
+      throw new Error(`cannot create a checkpoint at seq ${head.seq} before the previous checkpoint at seq ${previous.seq}`);
+    }
   }
   let from = previous !== undefined ? previous.seq + 1 : 0;
   if (head.seq - from + 1 > MAX_MERKLE_BATCH) from = head.seq - MAX_MERKLE_BATCH + 1;
-  if (from < 0) from = 0;
   const hashes = events.slice(from, head.seq + 1).map((event) => event.eventHash);
   return {
     merkleRoot: merkleRoot(hashes),
@@ -1051,6 +1055,16 @@ export function verifyCheckpoint(
     } else if (merkleRoot(batch.map((event) => event.eventHash)) !== typed.merkleRoot) {
       errors.push('checkpoint merkleRoot does not match the batch events: the batch was rewritten');
     }
+    // The batch start is derivable from the chain when the artifact claims no
+    // predecessor (start at 0, capped at the window). A checkpoint that
+    // claims a predecessor is checked in the previous block below; without
+    // that artifact the shorter window is visible but not falsifiable.
+    if (options.previous === undefined && typed.previousCheckpointDigest === null) {
+      const expectedFrom = Math.max(0, typed.seq - MAX_MERKLE_BATCH + 1);
+      if (typed.batchFromSeq !== expectedFrom) {
+        errors.push(`checkpoint batchFromSeq ${typed.batchFromSeq} does not match the expected batch start ${expectedFrom}`);
+      }
+    }
   }
 
   if (options.previous !== undefined) {
@@ -1078,6 +1092,12 @@ export function verifyCheckpoint(
             errors.push('the previous checkpoint no longer matches the chain: fork or rewrite detected');
           }
         }
+        if (typed.version === 3 && previousTyped.seq <= typed.seq) {
+          const expectedFrom = Math.max(previousTyped.seq + 1, typed.seq - MAX_MERKLE_BATCH + 1);
+          if (typed.batchFromSeq !== expectedFrom) {
+            errors.push(`checkpoint batchFromSeq ${typed.batchFromSeq} does not match the expected batch start ${expectedFrom}`);
+          }
+        }
       }
     }
   }
@@ -1088,6 +1108,10 @@ export function verifyCheckpoint(
 // ---------------------------------------------------------------------------
 // Per-event inclusion evidence (ticket 27, ADR-047)
 // ---------------------------------------------------------------------------
+
+function isV3Checkpoint(value: unknown): value is EvidenceCheckpointV3 {
+  return isRecord(value) && value.type === 'asl-anchor-checkpoint' && value.version === 3;
+}
 
 /** One RFC 6962 inclusion proof, bound to the event by seq and eventHash. */
 export interface InclusionProof {
@@ -1128,11 +1152,10 @@ export function createInclusionEvidence(
   events: readonly SecurityEvent[],
   checkpoint: EvidenceCheckpoint,
 ): EvidenceInclusion {
-  const version = isRecord(checkpoint) ? (checkpoint as { version?: unknown }).version : undefined;
-  if (version !== 3) {
+  if (!isV3Checkpoint(checkpoint)) {
     throw new Error('inclusion evidence requires a v3 checkpoint with a merkleRoot');
   }
-  const typed = checkpoint as EvidenceCheckpointV3;
+  const typed = checkpoint;
   const structure = checkpointStructureErrors(typed);
   if (structure.length > 0) {
     throw new Error(`inclusion evidence refused: the checkpoint is malformed: ${structure.join('; ')}`);
@@ -1208,10 +1231,10 @@ export function verifyInclusionEvidence(
     return fail(`unsupported inclusion evidence version ${String(raw.version)}`);
   }
   const rawCheckpoint = raw.checkpoint;
-  if (!isRecord(rawCheckpoint) || (rawCheckpoint as { version?: unknown }).version !== 3) {
+  if (!isV3Checkpoint(rawCheckpoint)) {
     return fail('inclusion evidence requires a v3 checkpoint with a merkleRoot');
   }
-  const checkpoint = rawCheckpoint as unknown as EvidenceCheckpointV3;
+  const checkpoint = rawCheckpoint;
   const bare = verifyCheckpointBare(checkpoint, options);
   if (!bare.valid) {
     return {
@@ -1287,6 +1310,10 @@ export function verifyInclusionEvidence(
       errors.push(`seq ${seq}: inclusion proof does not verify against the signed merkleRoot`);
     }
     proofCount += 1;
+  }
+
+  if (proofSeqs.size !== checkpoint.leafCount) {
+    errors.push(`inclusion evidence carries ${proofSeqs.size} proofs for a batch of ${checkpoint.leafCount} leaves`);
   }
 
   for (const [seq, event] of eventsBySeq) {

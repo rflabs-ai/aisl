@@ -48,8 +48,16 @@ was left, and what the next session should pick up.
   export. Ticket 27 carries the decision section.
 - Docs: ADR-047; Claims 19, 21, 39; THREAT_MODEL evidence row; TM-004; README,
   DEPLOYMENT, CURRENT_STATE, ROADMAP, CHANGELOG (Unreleased), tickets 24/27.
-- Tests: `tests/m19-merkle-inclusion.test.ts` (28 cases). h11's two v2-specific
+- Tests: `tests/m19-merkle-inclusion.test.ts` (33 cases). h11's two v2-specific
   cases now pin `version: 2`; v3 is the default elsewhere.
+- Review follow-up after the merge (independent standards and spec passes):
+  removed the one-implementation `MerkleTree` interface, replaced the
+  inclusion-artifact double cast with `isV3Checkpoint`, validated a `previous`
+  checkpoint's seq, hardened CLI JSON reads against null/malformed input,
+  required one proof per signed leaf, derived and checked the expected batch
+  start when the predecessor is present (or when the artifact claims none),
+  added cap, empty-root, bare-verifier, short-window, and zero-proof cases
+  (m19 33), and documented the verifier-first upgrade rule in ADR-047.
 
 **Left:**
 - Per-event ML-DSA *signatures* remain open (trigger: 10,000 events/day or the
@@ -69,7 +77,7 @@ was left, and what the next session should pick up.
   clean index, then commit the manifest and sidecar (tickets 26 and 27).
 
 **Evidence:**
-- Gate without `DATABASE_URL`: 961 tests, 939 pass, 0 fail, 22 skips.
+- Gate without `DATABASE_URL`: 966 tests, 944 pass, 0 fail, 22 skips.
   Typecheck clean.
 - `npm run demo`: exit 0; section 24 prints `VERIFIED per-event merkle
   inclusion` (6 proofs) and `DETECTED inclusion proof vs rewritten event`.
@@ -78,8 +86,8 @@ was left, and what the next session should pick up.
   artifact; inclusion build 12.295 ms, verify 28.111 ms; v3 checkpoint sign
   5.775 ms, verify 4.713 ms; valid.
 - Full Postgres run on the final tree (serial, disposable Postgres 16):
-  975 tests, 974 pass, 0 fail, 1 environment skip (the pg_dump rehearsal needs
-  `RESTORE_DATABASE_URL`). `tests/m19-merkle-inclusion.test.ts` alone: 28/28.
+  980 tests, 979 pass, 0 fail, 1 environment skip (the pg_dump rehearsal needs
+  `RESTORE_DATABASE_URL`). `tests/m19-merkle-inclusion.test.ts` alone: 33/33.
 
 ---
 

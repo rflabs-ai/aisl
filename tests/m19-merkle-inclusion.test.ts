@@ -28,6 +28,7 @@ import {
   createInclusionEvidence,
   verifyAnchoredEvidence,
   verifyCheckpoint,
+  verifyCheckpointBare,
   verifyInclusionEvidence,
   type EvidenceCheckpoint,
   type EvidenceCheckpointV3,
@@ -240,6 +241,61 @@ describe('M19: v3 checkpoint with a Merkle batch root', () => {
     assert.match(result.errors.join('; '), /batch|leafCount|merkleRoot/i);
   });
 
+  test('a re-signed short batch window is refused when there is no predecessor', () => {
+    const log = makeEvents(5);
+    const events = log.all();
+    const checkpoint = v3(createCheckpoint(events, { privateKeys: PRIVATE }));
+    const headOnly = resign(checkpoint, {
+      batchFromSeq: 4,
+      leafCount: 1,
+      merkleRoot: merkleRoot([events[4]!.eventHash]),
+    });
+    const result = verifyCheckpoint(headOnly, events, { publicKeys: PUBLIC });
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join('; '), /expected batch start/i);
+  });
+
+  test('a leafCount above the batch cap is refused', () => {
+    const log = makeEvents(3);
+    const events = log.all();
+    const checkpoint = v3(createCheckpoint(events, { privateKeys: PRIVATE }));
+    const oversized = resign(checkpoint, { leafCount: MAX_MERKLE_BATCH + 1 });
+    const result = verifyCheckpoint(oversized, events, { publicKeys: PUBLIC });
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join('; '), /batch cap/i);
+  });
+
+  test('an empty batch with a non-empty root is refused', () => {
+    const log = makeEvents(3);
+    const events = log.all();
+    const first = v3(createCheckpoint(events, { privateKeys: PRIVATE, now: 1000 }));
+    const empty = v3(createCheckpoint(events, { privateKeys: PRIVATE, now: 2000, previous: first }));
+    assert.equal(empty.leafCount, 0);
+    const wrongRoot = resign(empty, { merkleRoot: sha256('not empty') });
+    const result = verifyCheckpoint(wrongRoot, events, { publicKeys: PUBLIC });
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join('; '), /empty-tree root/i);
+  });
+
+  test('verifyCheckpointBare authenticates the suite but does not bind the chain', () => {
+    const log = makeEvents(3);
+    const events = log.all();
+    const checkpoint = v3(createCheckpoint(events, { privateKeys: PRIVATE }));
+    const bare = verifyCheckpointBare(checkpoint, { publicKeys: PUBLIC });
+    assert.equal(bare.valid, true, bare.errors.join('; '));
+
+    const stripped = { ...checkpoint, signatures: { ed25519: checkpoint.signatures.ed25519 } };
+    assert.equal(verifyCheckpointBare(stripped, { publicKeys: PUBLIC }).valid, false);
+
+    const wrongRoot = resign(checkpoint, { merkleRoot: sha256('wrong root') });
+    assert.equal(
+      verifyCheckpointBare(wrongRoot, { publicKeys: PUBLIC }).valid,
+      true,
+      'bare verification has no batch to recompute from; it must not pretend to bind the root',
+    );
+    assert.equal(verifyCheckpoint(wrongRoot, events, { publicKeys: PUBLIC }).valid, false);
+  });
+
   test('v2 checkpoints still verify with the full suite', () => {
     const log = makeEvents(3);
     const events = log.all();
@@ -382,13 +438,34 @@ describe('M19: per-event inclusion evidence', () => {
     const events = log.all();
     const checkpoint = v3(createCheckpoint(events, { privateKeys: PRIVATE }));
     const artifact = createInclusionEvidence(events, checkpoint);
-    const wrongRoot: EvidenceInclusion = {
+    const unsignedWrongRoot: EvidenceInclusion = {
       ...artifact,
       checkpoint: { ...checkpoint, merkleRoot: sha256('wrong root') },
     };
-    const verified = verifyInclusionEvidence(wrongRoot, events, { publicKeys: PUBLIC });
+    const verified = verifyInclusionEvidence(unsignedWrongRoot, events, { publicKeys: PUBLIC });
     assert.equal(verified.valid, false);
     assert.match(verified.errors.join('; '), /signature|merkle/i);
+
+    // Even a host attacker with both private keys cannot make a wrong root
+    // verify: every proof is checked against the signed root.
+    const resignedWrongRoot: EvidenceInclusion = {
+      ...artifact,
+      checkpoint: resign(checkpoint, { merkleRoot: sha256('wrong root') }),
+    };
+    const resigned = verifyInclusionEvidence(resignedWrongRoot, events, { publicKeys: PUBLIC });
+    assert.equal(resigned.valid, false);
+    assert.match(resigned.errors.join('; '), /inclusion proof does not verify/i);
+  });
+
+  test('zero proofs for a non-empty batch is refused', () => {
+    const log = makeEvents(5);
+    const events = log.all();
+    const checkpoint = v3(createCheckpoint(events, { privateKeys: PRIVATE }));
+    const artifact = createInclusionEvidence(events, checkpoint);
+    const empty: EvidenceInclusion = { ...artifact, proofs: [] };
+    const verified = verifyInclusionEvidence(empty, [], { publicKeys: PUBLIC });
+    assert.equal(verified.valid, false);
+    assert.match(verified.errors.join('; '), /proofs for a batch/i);
   });
 
   test('missing, duplicate, and mis-indexed proofs are refused', () => {

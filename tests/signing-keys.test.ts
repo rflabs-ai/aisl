@@ -99,6 +99,26 @@ describe('signing keys', () => {
     }
   });
 
+  test('5b. an ephemeral ML-DSA pair is not reusable by a strict write', () => {
+    const savedPrivate = process.env.EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM;
+    const savedPublic = process.env.EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM;
+    delete process.env.EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM;
+    delete process.env.EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM;
+    resetSigningKeysForTest();
+    try {
+      eventSigningKeys({ allowEphemeral: true, suite: ['ml-dsa-87'] });
+      assert.throws(
+        () => eventSigningKeys({ allowEphemeral: false, suite: ['ml-dsa-87'] }),
+        /EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM/,
+        'an ephemeral pair must never satisfy a production write',
+      );
+    } finally {
+      if (savedPrivate !== undefined) process.env.EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM = savedPrivate;
+      if (savedPublic !== undefined) process.env.EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM = savedPublic;
+      resetSigningKeysForTest();
+    }
+  });
+
   test('6. no PEM or private-key fragment appears in a signed body or a thrown error', () => {
     const body = { type: 'signing-keys-test', signatureSuite: ['ed25519', 'ml-dsa-87'] as const };
     const signatures = signSignatureMap(body, {

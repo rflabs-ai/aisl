@@ -59,8 +59,8 @@ interface ResolvedPair {
   publicKey?: KeyObject;
 }
 
-/** The one cache: per algorithm, so a subset request reuses the same pair. */
-const cachedEventKeys = new Map<SignatureAlgorithm, ResolvedPair>();
+/** The one cache: per algorithm and per mode, so an ephemeral pair can never satisfy a strict request. */
+const cachedEventKeys = new Map<string, ResolvedPair>();
 
 function nonEmpty(value: string | undefined): string | undefined {
   return value !== undefined && value.trim() !== '' ? value : undefined;
@@ -149,10 +149,12 @@ export function eventSigningKeys(
   const publicKeys: SignaturePublicKeys = {};
 
   for (const algorithm of suite) {
-    let pair = cacheable ? cachedEventKeys.get(algorithm) : undefined;
+    const mode = options.allowEphemeral === true ? 'ephemeral' : 'strict';
+    const cacheKey = `${algorithm}:${mode}`;
+    let pair = cacheable ? cachedEventKeys.get(cacheKey) : undefined;
     if (pair === undefined) {
       pair = resolveEventPair(algorithm, env, options.allowEphemeral === true);
-      if (cacheable) cachedEventKeys.set(algorithm, pair);
+      if (cacheable) cachedEventKeys.set(cacheKey, pair);
     }
     if (pair.privateKey !== undefined) privateKeys[algorithm] = pair.privateKey;
     if (pair.publicKey !== undefined) publicKeys[algorithm] = pair.publicKey;

@@ -36,8 +36,8 @@ function Check([string]$name, [scriptblock]$probe) {
 
 Write-Host '== ai-security-layer setup ==' -ForegroundColor Cyan
 
-# 1. Node >= 22.5 (package.json engines).
-Check 'node >= 22.5' {
+# 1. Node >= 24.18.0 (package.json engines; native ML-DSA-87 needs OpenSSL 3.5).
+Check 'node >= 24.18.0' {
     # Normalize to one line first: some CI shells return an array here, and
     # splitting an array yields an array of arrays, which fails the [int] cast.
     $raw = @(node --version)[0]
@@ -46,8 +46,8 @@ Check 'node >= 22.5' {
     $major = $parts[0]
     $minor = $parts[1]
     if (-not $major -or -not $minor) { throw "unparsable version output: $version" }
-    if ([int]$major -lt 22 -or ([int]$major -eq 22 -and [int]$minor -lt 5)) {
-        throw "found $version, need >= 22.5"
+    if ([int]$major -lt 24 -or ([int]$major -eq 24 -and [int]$minor -lt 18)) {
+        throw "found $version, need >= 24.18.0"
     }
     "found $version"
 }

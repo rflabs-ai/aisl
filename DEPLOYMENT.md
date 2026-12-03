@@ -19,7 +19,7 @@ backups, DR, admin access, customer responsibility, vendor responsibility.
 - **Admin access:** filesystem.
 - **Customer responsibility:** n/a. **Vendor:** n/a.
 - **Setup (M15, ADR-020):** `scripts/setup.ps1` / `scripts/setup.sh` — a
-  reproducible, offline environment: Node ≥ 22.5 / git / npm checks, `npm
+  reproducible, offline environment: Node ≥ 24.18.0 / git / npm checks, `npm
   install`, typecheck, and tests, exiting nonzero on the first failed check.
   No `curl | bash`, no remote fetches, no privilege escalation — the repo is
   the review gate. `-WithPostgres` / `--with-postgres` optionally bootstraps

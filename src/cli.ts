@@ -101,6 +101,7 @@ import {
   type EvidenceCheckpoint,
 } from './anchors.ts';
 import { RetentionLedger } from './retention.ts';
+import { assertCryptoRuntime } from './signature-suite.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -2190,6 +2191,12 @@ async function policyCommand(): Promise<void> {
 const argv = process.argv.slice(2);
 if (hasSecretInArgv(argv)) {
   console.error('usage.secret-in-argv: refusing a flag value that looks like key material');
+  process.exit(2);
+}
+try {
+  assertCryptoRuntime();
+} catch (error) {
+  console.error(`runtime: ${(error as Error).message}`);
   process.exit(2);
 }
 const command = argv[0] ?? 'demo';

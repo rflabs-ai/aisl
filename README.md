@@ -94,8 +94,8 @@ package.
 
 ## Quick start
 
-Requires **Node.js >= 22.18** (uses native TypeScript execution, `node:test`,
-`node:sqlite` — no build step).
+Requires **Node.js >= 24.18.0** (native TypeScript execution, `node:test`,
+`node:sqlite`, and native ML-DSA-87 via OpenSSL 3.5 — no build step).
 
 ```bash
 npm install                 # runtime + dev deps: jose, postgres, typescript, @types/node

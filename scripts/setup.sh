@@ -22,20 +22,20 @@ check() {
 
 echo '== ai-security-layer setup =='
 
-# 1. Node >= 22.5 (package.json engines).
+# 1. Node >= 24.18.0 (package.json engines; native ML-DSA-87 needs OpenSSL 3.5).
 node_ok() {
   command -v node >/dev/null 2>&1 || { echo 'node not found on PATH'; return 1; }
   version="$(node --version | sed 's/^v//')"
   major="${version%%.*}"
   minor="$(echo "$version" | cut -d. -f2)"
   if [ -z "$major" ] || [ -z "$minor" ]; then { echo "unparsable version output: $version"; return 1; }; fi
-  if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 5 ]; }; then
-    echo "found $version, need >= 22.5"
+  if [ "$major" -lt 24 ] || { [ "$major" -eq 24 ] && [ "$minor" -lt 18 ]; }; then
+    echo "found $version, need >= 24.18.0"
     return 1
   fi
   echo "found $version"
 }
-check 'node >= 22.5' node_ok
+check 'node >= 24.18.0' node_ok
 
 # 2. git on PATH (the M15 Git integration shells out to the installed CLI).
 check 'git available' git --version

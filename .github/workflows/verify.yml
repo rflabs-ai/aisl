@@ -15,8 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # engines floor is 22.18; the dev machine runs 24.
-        node: [22, 24]
+        # engines floor is 24.18.0: native ML-DSA-87 (OpenSSL 3.5).
+        node: [24.18.0]
     steps:
       - uses: actions/checkout@v4
 

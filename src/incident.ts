@@ -23,7 +23,7 @@
  * authorization, session, and audit services.
  */
 
-import { createHash, type KeyObject } from 'node:crypto';
+import { createHash, createPublicKey, type KeyObject } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { canonicalJson, type Principal } from './domain.ts';
@@ -33,13 +33,32 @@ import {
   type SecurityEvent,
   eventHash,
   eventPublicKey,
-  verifyBundle,
   verifyEventSignature,
 } from './events.ts';
 import { AuthorizationService, type FreezeEntry } from './pdp.ts';
 import { SessionManager } from './session-manager.ts';
 import { AuditQueryService } from './audit-query.ts';
-import { type SignaturePublicKeys } from './signature-suite.ts';
+import {
+  createInclusionEvidence,
+  verifyCheckpointBare,
+  type EvidenceCheckpoint,
+  type EvidenceCheckpointV3,
+  type InclusionProof,
+} from './anchors.ts';
+import { verifyMerkleInclusion } from './merkle.ts';
+import { eventPrivateKeys } from './signing-keys.ts';
+import {
+  assertSuitePolicy,
+  canonicalSuite,
+  requiredSignaturesFromEnv,
+  signSignatureMap,
+  signatureSuiteFromEnv,
+  verifySignatureMap,
+  type SignatureAlgorithm,
+  type SignatureMap,
+  type SignaturePrivateKeys,
+  type SignaturePublicKeys,
+} from './signature-suite.ts';
 
 export type IncidentScope = 'tenant' | 'global';
 
@@ -175,10 +194,26 @@ export interface PreservationInput {
   readonly fromSeq: number;
   readonly toSeq: number;
   readonly outPath: string;
+  /**
+   * Ticket 34: v3 checkpoints to carry inclusion proofs for. Repeatable on the
+   * CLI (`--checkpoint <path>`); each entry contributes one `inclusion` record.
+   */
+  readonly checkpoints?: readonly EvidenceCheckpoint[];
+  /**
+   * Ticket 33: v2 is the default (hybrid suite + inclusion). v1 is the legacy
+   * reader seam for tests and old artifacts; it writes no bundle signature.
+   */
+  readonly version?: 1 | 2;
+  /**
+   * Test/embedder key seam. Production resolves the event private keys from
+   * the environment and refuses when either is missing.
+   */
+  readonly privateKeys?: SignaturePrivateKeys;
 }
 
 export interface PreservationResult {
   readonly path: string;
+  readonly version: 1 | 2;
   readonly digest: string;
   readonly events: number;
   readonly fromSeq: number;
@@ -187,11 +222,27 @@ export interface PreservationResult {
   readonly chainValid: boolean;
   readonly anchorMatch: boolean;
   readonly eventSeq: number;
+  readonly inclusionStatus?: InclusionStatus;
+  readonly uncoveredSeqRanges?: readonly SeqRange[];
+  readonly inclusionProofs?: number;
 }
 
-export interface IncidentBundle {
+export type InclusionStatus = 'full' | 'partial';
+
+/** A contiguous run of bundle event seqs not covered by any supplied checkpoint batch. */
+export interface SeqRange {
+  readonly fromSeq: number;
+  readonly toSeq: number;
+}
+
+/** Ticket 34: one checkpoint plus the proofs for the bundle events in its batch. */
+export interface IncidentInclusion {
+  readonly checkpoint: EvidenceCheckpointV3;
+  readonly proofs: readonly InclusionProof[];
+}
+
+interface IncidentBundleBase {
   readonly type: 'asl-incident-bundle';
-  readonly version: 1;
   /**
    * The tenant whose events are included; `'*'` is the global-incident
    * filtered view over events recorded with `tenantId: ''`.
@@ -217,14 +268,44 @@ export interface IncidentBundle {
   readonly contiguous: boolean;
   readonly chainValid: boolean;
   readonly anchorMatch: boolean;
-  /** sha256 over canonicalJson(bundle minus digest) — independently recomputable. */
+  /** sha256 over canonicalJson(content minus digest and signatures) — recomputable offline. */
   readonly digest: string;
 }
+
+/** Legacy Ed25519-only incident bundle; refused unless `allowLegacy: true`. */
+export interface IncidentBundleV1 extends IncidentBundleBase {
+  readonly version: 1;
+}
+
+/**
+ * Ticket 33/34: hybrid bundle signature over `canonicalJson(body)`, where the
+ * body is this bundle without `signatures` and includes `digest` and
+ * `signatureSuite`. `inclusion` carries the supplied v3 checkpoint batches and
+ * the proofs for the bundle events inside each; `inclusionStatus` records
+ * whether every bundle event is covered or which seq ranges are not.
+ */
+export interface IncidentBundleV2 extends IncidentBundleBase {
+  readonly version: 2;
+  readonly signatureSuite: readonly SignatureAlgorithm[];
+  readonly signatures: SignatureMap;
+  readonly inclusion: readonly IncidentInclusion[];
+  readonly inclusionStatus: InclusionStatus;
+  readonly uncoveredSeqRanges: readonly SeqRange[];
+}
+
+export type IncidentBundle = IncidentBundleV1 | IncidentBundleV2;
+
+/** A v2 bundle before its suite and signature map are applied. */
+export type IncidentBundleDraftV2 = Omit<IncidentBundleV2, 'signatureSuite' | 'signatures'>;
 
 export interface BundleVerification {
   readonly valid: boolean;
   readonly digestMatches: boolean;
   readonly bundleValid: boolean;
+  readonly suiteValid: boolean;
+  readonly inclusionValid: boolean;
+  readonly legacy: boolean;
+  readonly inclusionStatus?: InclusionStatus;
   readonly errors: readonly string[];
 }
 
@@ -266,20 +347,307 @@ export class IncidentEvidenceError extends Error {
   }
 }
 
-/**
- * sha256 over the bundle content (everything except its own digest). The
- * content is normalized through a JSON round-trip first: the in-memory event
- * objects carry explicit `undefined` fields that JSON serialization drops, and
- * the digest must be recomputable from the written file.
- */
-export function bundleDigest(bundle: IncidentBundle): string {
-  const { digest: _digest, ...content } = bundle;
-  return createHash('sha256').update(canonicalJson(JSON.parse(JSON.stringify(content))), 'utf8').digest('hex');
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isV3Checkpoint(value: unknown): value is EvidenceCheckpointV3 {
+  return isRecord(value) && value.type === 'asl-anchor-checkpoint' && value.version === 3;
 }
 
 /**
- * Offline bundle verification: content digest, recorded chain state, then the
- * event chain itself (hashes + Ed25519 signatures) via `verifyBundle`.
+ * The bundle content covered by `digest` and, for v2, by the suite signature
+ * body. `digest` and `signatures` are deliberately absent: the digest is over
+ * content without itself, and the suite signs the body with the digest and
+ * suite included but the signature map excluded.
+ */
+function incidentBundleContent(bundle: IncidentBundle | IncidentBundleDraftV2): Record<string, unknown> {
+  // Normalize through the JSON round trip every persistence path performs:
+  // explicit `undefined` event fields are dropped on write, so signing or
+  // hashing the raw in-memory objects would produce bytes the stored artifact
+  // cannot reproduce (the same lesson as eventBody in events.ts).
+  const content: Record<string, unknown> = {
+    type: bundle.type,
+    version: bundle.version,
+    tenantId: bundle.tenantId,
+    requestedFromSeq: bundle.requestedFromSeq,
+    requestedToSeq: bundle.requestedToSeq,
+    fromSeq: bundle.fromSeq,
+    toSeq: bundle.toSeq,
+    generatedAt: bundle.generatedAt,
+    events: JSON.parse(JSON.stringify(bundle.events)),
+    head: bundle.head,
+    previousHead: bundle.previousHead,
+    contiguous: bundle.contiguous,
+    chainValid: bundle.chainValid,
+    anchorMatch: bundle.anchorMatch,
+  };
+  if (bundle.version === 2) {
+    content.inclusion = JSON.parse(JSON.stringify(bundle.inclusion));
+    content.inclusionStatus = bundle.inclusionStatus;
+    content.uncoveredSeqRanges = JSON.parse(JSON.stringify(bundle.uncoveredSeqRanges));
+  }
+  return content;
+}
+
+/**
+ * sha256 over the bundle content (everything except `digest` and, on v2,
+ * `signatures`). The content is normalized through a JSON round-trip first:
+ * the in-memory event objects carry explicit `undefined` fields that JSON
+ * serialization drops, and the digest must be recomputable from the written
+ * file.
+ */
+export function bundleDigest(bundle: IncidentBundle | IncidentBundleDraftV2): string {
+  return createHash('sha256')
+    .update(canonicalJson(JSON.parse(JSON.stringify(incidentBundleContent(bundle)))), 'utf8')
+    .digest('hex');
+}
+
+/**
+ * Ticket 33: sign a v2 bundle body with every algorithm in the write suite.
+ * Refuses a suite below the verifier floor and any missing private key, naming
+ * the algorithm only (never key material). The signed bytes are
+ * `canonicalJson(body)` where the body excludes `signatures` and includes
+ * `digest` and `signatureSuite`.
+ */
+export function signIncidentBundle(
+  draft: IncidentBundleDraftV2,
+  options: { suite?: readonly SignatureAlgorithm[]; privateKeys?: SignaturePrivateKeys } = {},
+): IncidentBundleV2 {
+  const suite = options.suite !== undefined ? canonicalSuite(options.suite) : signatureSuiteFromEnv();
+  try {
+    assertSuitePolicy(suite, requiredSignaturesFromEnv());
+  } catch (error) {
+    throw new IncidentEvidenceError((error as Error).message);
+  }
+  const privateKeys = options.privateKeys ?? eventPrivateKeys({ suite });
+  const missing = suite.filter((algorithm) => privateKeys[algorithm] === undefined);
+  if (missing.length > 0) {
+    throw new IncidentEvidenceError(
+      `incident bundle v2 requires both event private keys: missing ${missing.join(', ')} `
+        + '(set EVENT_SIGNING_PRIVATE_KEY_PEM and EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM; npm run keygen:event)',
+    );
+  }
+  const body = { ...incidentBundleContent(draft), digest: draft.digest, signatureSuite: suite };
+  return { ...draft, signatureSuite: suite, signatures: signSignatureMap(body, privateKeys) };
+}
+
+/** Derive the verification half of a supplied private-key set (never printed). */
+function publicKeysFromPrivate(keys: SignaturePrivateKeys): SignaturePublicKeys {
+  const publicKeys: SignaturePublicKeys = {};
+  for (const algorithm of Object.keys(keys) as SignatureAlgorithm[]) {
+    const key = keys[algorithm];
+    if (key !== undefined) publicKeys[algorithm] = createPublicKey(key);
+  }
+  return publicKeys;
+}
+
+function seqRanges(seqs: readonly number[]): SeqRange[] {
+  const ranges: SeqRange[] = [];
+  for (const seq of seqs) {
+    const last = ranges.at(-1);
+    if (last !== undefined && seq === last.toSeq + 1) {
+      ranges[ranges.length - 1] = { fromSeq: last.fromSeq, toSeq: seq };
+    } else {
+      ranges.push({ fromSeq: seq, toSeq: seq });
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Ticket 34: build the inclusion records for the supplied v3 checkpoints.
+ * Proofs come from the FULL chain batch (`chainEvents`), never from the
+ * tenant-filtered bundle; only the proofs for bundle events are carried. The
+ * status is `full` when every bundle event falls inside at least one supplied
+ * batch, otherwise `partial` plus the uncovered bundle seq ranges.
+ */
+export function buildIncidentInclusion(
+  bundleEvents: readonly SecurityEvent[],
+  chainEvents: readonly SecurityEvent[],
+  checkpoints: readonly EvidenceCheckpoint[],
+): { inclusion: IncidentInclusion[]; status: InclusionStatus; uncoveredSeqRanges: readonly SeqRange[] } {
+  const bundleSeqs = new Set(bundleEvents.map((event) => event.seq));
+  const inclusion: IncidentInclusion[] = [];
+  for (const checkpoint of checkpoints) {
+    if (checkpoint.version !== 3) {
+      throw new IncidentEvidenceError(
+        `incident inclusion requires a v3 checkpoint (received version ${checkpoint.version})`,
+      );
+    }
+    const batch = chainEvents.filter(
+      (event) => event.seq >= checkpoint.batchFromSeq && event.seq <= checkpoint.batchToSeq,
+    );
+    let evidence;
+    try {
+      evidence = createInclusionEvidence(batch, checkpoint);
+    } catch (error) {
+      throw new IncidentEvidenceError(`incident inclusion refused: ${(error as Error).message}`);
+    }
+    inclusion.push({
+      checkpoint,
+      proofs: evidence.proofs.filter((proof) => bundleSeqs.has(proof.seq)),
+    });
+  }
+  const covered = new Set<number>();
+  for (const entry of inclusion) {
+    for (const seq of bundleSeqs) {
+      if (seq >= entry.checkpoint.batchFromSeq && seq <= entry.checkpoint.batchToSeq) covered.add(seq);
+    }
+  }
+  const uncovered = [...bundleSeqs].filter((seq) => !covered.has(seq)).sort((a, b) => a - b);
+  return {
+    inclusion,
+    status: uncovered.length === 0 ? 'full' : 'partial',
+    uncoveredSeqRanges: seqRanges(uncovered),
+  };
+}
+
+function verifyIncidentInclusion(
+  bundle: IncidentBundleV2,
+  publicKeys: SignaturePublicKeys,
+  required: readonly SignatureAlgorithm[],
+): { valid: boolean; errors: readonly string[]; status: InclusionStatus } {
+  const errors: string[] = [];
+  const rawInclusion: unknown = bundle.inclusion;
+  if (!Array.isArray(rawInclusion)) {
+    return { valid: false, errors: ['bundle inclusion is not an array'], status: 'partial' };
+  }
+  const bySeq = new Map<number, SecurityEvent>();
+  for (const event of bundle.events) bySeq.set(event.seq, event);
+  const covered = new Set<number>();
+
+  for (const rawEntry of rawInclusion as readonly unknown[]) {
+    if (!isRecord(rawEntry)) {
+      errors.push('inclusion entry is not an object');
+      continue;
+    }
+    const rawCheckpoint = rawEntry.checkpoint;
+    if (!isV3Checkpoint(rawCheckpoint)) {
+      errors.push('inclusion entry requires a v3 asl-anchor-checkpoint');
+      continue;
+    }
+    const checkpoint = rawCheckpoint;
+    const batchOk =
+      Number.isSafeInteger(checkpoint.batchFromSeq) && checkpoint.batchFromSeq >= 0
+      && Number.isSafeInteger(checkpoint.batchToSeq) && checkpoint.batchToSeq >= 0
+      && Number.isSafeInteger(checkpoint.leafCount) && checkpoint.leafCount >= 0;
+    if (!batchOk) {
+      errors.push('inclusion checkpoint batch fields are not non-negative integers');
+      continue;
+    }
+    const bare = verifyCheckpointBare(checkpoint, { publicKeys, required });
+    if (!bare.valid) {
+      errors.push(...bare.errors.map((error) => `checkpoint ${checkpoint.seq}: ${error}`));
+    }
+
+    const bound = bySeq.get(checkpoint.seq);
+    if (bound !== undefined && bound.eventHash !== checkpoint.headHash) {
+      errors.push(`checkpoint ${checkpoint.seq}: headHash does not match the bundle event at that seq`);
+    }
+
+    const rawProofs = rawEntry.proofs;
+    if (!Array.isArray(rawProofs)) {
+      errors.push(`checkpoint ${checkpoint.seq}: proofs is not an array`);
+      continue;
+    }
+    const proofSeqs = new Set<number>();
+    for (const rawProof of rawProofs as readonly unknown[]) {
+      if (!isRecord(rawProof)) {
+        errors.push(`checkpoint ${checkpoint.seq}: inclusion proof is not an object`);
+        continue;
+      }
+      const { seq, eventHash: proofHash, index, path } = rawProof as {
+        seq?: unknown;
+        eventHash?: unknown;
+        index?: unknown;
+        path?: unknown;
+      };
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+        errors.push(`checkpoint ${checkpoint.seq}: proof seq is not a non-negative integer`);
+        continue;
+      }
+      if (typeof proofHash !== 'string' || !SHA256_HEX.test(proofHash)) {
+        errors.push(`seq ${seq}: proof eventHash is not a sha256 hex digest`);
+        continue;
+      }
+      if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) {
+        errors.push(`seq ${seq}: proof index is not a non-negative integer`);
+        continue;
+      }
+      if (!Array.isArray(path) || path.some((value) => typeof value !== 'string')) {
+        errors.push(`seq ${seq}: proof path is not an array of hashes`);
+        continue;
+      }
+      if (proofSeqs.has(seq)) {
+        errors.push(`duplicate inclusion proof for seq ${seq}`);
+        continue;
+      }
+      proofSeqs.add(seq);
+      if (seq < checkpoint.batchFromSeq || seq > checkpoint.batchToSeq) {
+        errors.push(`proof for seq ${seq} is outside the checkpoint batch ${checkpoint.batchFromSeq}..${checkpoint.batchToSeq}`);
+        continue;
+      }
+      if (index !== seq - checkpoint.batchFromSeq) {
+        errors.push(`seq ${seq}: proof index ${index} does not match the batch position ${seq - checkpoint.batchFromSeq}`);
+        continue;
+      }
+      const event = bySeq.get(seq);
+      if (event === undefined) {
+        errors.push(`proof for seq ${seq} is not an event in the bundle`);
+        continue;
+      }
+      if (event.eventHash !== proofHash) {
+        errors.push(`seq ${seq}: proof eventHash does not match the bundle event`);
+        continue;
+      }
+      if (!verifyMerkleInclusion(proofHash, { index, path: path as readonly string[] }, checkpoint.merkleRoot, checkpoint.leafCount)) {
+        errors.push(`seq ${seq}: inclusion proof does not verify against the signed merkleRoot`);
+      }
+    }
+
+    for (const event of bundle.events) {
+      if (event.seq < checkpoint.batchFromSeq || event.seq > checkpoint.batchToSeq) continue;
+      covered.add(event.seq);
+      if (!proofSeqs.has(event.seq)) {
+        errors.push(`seq ${event.seq}: no inclusion proof for an in-batch bundle event`);
+      }
+    }
+  }
+
+  const uncovered = [...bySeq.keys()].filter((seq) => !covered.has(seq)).sort((a, b) => a - b);
+  const status: InclusionStatus = uncovered.length === 0 ? 'full' : 'partial';
+  if (bundle.inclusionStatus !== status) {
+    errors.push(`bundle inclusionStatus is '${String(bundle.inclusionStatus)}' but the coverage is '${status}'`);
+  }
+  const ranges = seqRanges(uncovered);
+  if (canonicalJson(ranges) !== canonicalJson(bundle.uncoveredSeqRanges)) {
+    errors.push('bundle uncoveredSeqRanges do not match the uncovered bundle events');
+  }
+  return { valid: errors.length === 0, errors, status };
+}
+
+function verificationFailure(
+  errors: readonly string[],
+  legacy = false,
+): BundleVerification {
+  return {
+    valid: false,
+    digestMatches: false,
+    bundleValid: false,
+    suiteValid: false,
+    inclusionValid: false,
+    legacy,
+    errors,
+  };
+}
+
+/**
+ * Offline bundle verification. v1 (Ed25519 only) requires `allowLegacy`; v2
+ * verifies the content digest, the hybrid suite (every entry required), the
+ * per-event Ed25519 signatures, then the checkpoint inclusion proofs.
  */
 export function verifyIncidentBundle(
   bundle: IncidentBundle,
@@ -288,11 +656,70 @@ export function verifyIncidentBundle(
     publicKeys?: SignaturePublicKeys;
     allowLegacy?: boolean;
     anchorContent?: string;
+    required?: readonly SignatureAlgorithm[];
   } = {},
 ): BundleVerification {
+  if (!isRecord(bundle) || bundle.type !== 'asl-incident-bundle') {
+    return verificationFailure(['incident bundle type is not asl-incident-bundle']);
+  }
+  const version: unknown = bundle.version;
+  if (version !== 1 && version !== 2) {
+    return verificationFailure([`unsupported incident bundle version ${String(version)}`]);
+  }
+  const legacy = version === 1;
+  if (legacy && options.allowLegacy !== true) {
+    return verificationFailure(
+      ['legacy-refused: a v1 incident bundle (Ed25519 only) requires allowLegacy: true'],
+      true,
+    );
+  }
+
   const errors: string[] = [];
-  const digestMatches = /^[0-9a-f]{64}$/.test(bundle.digest) && bundle.digest === bundleDigest(bundle);
+  const publicKeys: SignaturePublicKeys = { ...(options.publicKeys ?? {}) };
+  if (options.publicKey !== undefined) publicKeys.ed25519 = options.publicKey;
+
+  let digestMatches = false;
+  try {
+    digestMatches = SHA256_HEX.test(bundle.digest) && bundle.digest === bundleDigest(bundle);
+  } catch {
+    digestMatches = false;
+  }
   if (!digestMatches) errors.push('digest does not match bundle content');
+
+  let suiteValid = true;
+  if (bundle.version === 2) {
+    try {
+      const body = {
+        ...incidentBundleContent(bundle),
+        digest: bundle.digest,
+        signatureSuite: bundle.signatureSuite,
+      };
+      const check = verifySignatureMap(
+        body,
+        bundle.signatures,
+        publicKeys,
+        options.required ?? requiredSignaturesFromEnv(),
+      );
+      suiteValid = check.valid;
+      errors.push(...check.errors.map((error) => `bundle suite: ${error}`));
+    } catch (error) {
+      suiteValid = false;
+      errors.push(`bundle suite: ${(error as Error).message}`);
+    }
+  }
+
+  if (!isRecord(bundle) || !Array.isArray(bundle.events)) {
+    errors.push('bundle events is not an array');
+    return {
+      valid: false,
+      digestMatches,
+      bundleValid: false,
+      suiteValid,
+      inclusionValid: false,
+      legacy,
+      errors,
+    };
+  }
   if (!bundle.chainValid) errors.push('bundle recorded an invalid live chain at preservation time');
 
   const events = bundle.events;
@@ -312,45 +739,50 @@ export function verifyIncidentBundle(
     errors.push('bundle claims a contiguous slice but the event linkage is broken');
   }
 
-  const exported: AuditExport = {
-    tenantId: bundle.tenantId,
-    generatedAt: bundle.generatedAt,
-    fromSeq: bundle.fromSeq,
-    toSeq: bundle.toSeq,
-    events,
-    head: bundle.head,
-    previousHead: bundle.previousHead,
-  };
   const authenticity: string[] = [];
-  let bundleValid: boolean;
-  if (bundle.contiguous && recomputedContiguous) {
-    // Strong path: the slice is an unbroken chain — verify linkage + hashes +
-    // signatures (and the anchor head) with the shared bundle verifier.
-    const offline = verifyBundle(exported, {
-      ...(options.publicKey ? { publicKey: options.publicKey } : {}),
-      ...(options.publicKeys ? { publicKeys: options.publicKeys } : {}),
-      ...(options.allowLegacy !== undefined ? { allowLegacy: options.allowLegacy } : {}),
-      ...(options.anchorContent ? { anchorContent: options.anchorContent } : {}),
-    });
-    bundleValid = offline.valid;
-    authenticity.push(...offline.errors.map((e) => `offline: ${e}`));
-  } else {
-    // Filtered view (global incident, or a tenant interleaved with other
-    // tenants): linkage is absent by construction. Verify each event's hash
-    // and signature, the recorded live-chain state, and the anchor head.
-    for (const e of events) {
-      if (eventHash(e) !== e.eventHash) authenticity.push(`seq ${e.seq}: event hash mismatch`);
-      if (options.publicKey && (!e.signature || !verifyEventSignature(e, options.publicKey))) {
-        authenticity.push(`seq ${e.seq}: signature verification failed`);
-      }
+  const ed25519 = publicKeys.ed25519;
+  if (bundle.version === 2 && ed25519 === undefined) {
+    authenticity.push('missing-public-key: ed25519 (per-event signatures remain Ed25519)');
+  }
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (eventHash(event) !== event.eventHash) authenticity.push(`seq ${event.seq}: event hash mismatch`);
+    if (bundle.contiguous && recomputedContiguous && i > 0 && event.previousEventHash !== events[i - 1]!.eventHash) {
+      authenticity.push(`seq ${event.seq}: previousEventHash does not match the previous included event`);
     }
-    if (options.anchorContent !== undefined && last && !options.anchorContent.includes(`${last.seq}:${last.eventHash}`)) {
-      authenticity.push(`head hash ${last.seq}:${last.eventHash} not present in anchor content`);
+    if (ed25519 !== undefined && (!event.signature || !verifyEventSignature(event, ed25519))) {
+      authenticity.push(`seq ${event.seq}: signature verification failed`);
     }
-    bundleValid = authenticity.length === 0;
+  }
+  if (options.anchorContent !== undefined && last && !options.anchorContent.includes(`${last.seq}:${last.eventHash}`)) {
+    authenticity.push(`head hash ${last.seq}:${last.eventHash} not present in anchor content`);
   }
   errors.push(...authenticity);
-  return { valid: errors.length === 0, digestMatches, bundleValid, errors };
+  const bundleValid = authenticity.length === 0;
+
+  let inclusionValid = true;
+  let inclusionStatus: InclusionStatus | undefined;
+  if (bundle.version === 2) {
+    const inclusion = verifyIncidentInclusion(
+      bundle,
+      publicKeys,
+      options.required ?? requiredSignaturesFromEnv(),
+    );
+    inclusionValid = inclusion.valid;
+    inclusionStatus = inclusion.status;
+    errors.push(...inclusion.errors);
+  }
+
+  return {
+    valid: errors.length === 0,
+    digestMatches,
+    bundleValid,
+    suiteValid,
+    inclusionValid,
+    legacy,
+    ...(inclusionStatus !== undefined ? { inclusionStatus } : {}),
+    errors,
+  };
 }
 
 // ponytail: 1000-event page size (the M6 boundary). upgrade: cursor/stream if incident windows routinely exceed memory.
@@ -743,9 +1175,13 @@ export class IncidentService {
     const anchor = this.eventLog.anchor();
     const anchorMatch = anchor !== '' && anchor.includes(`${exported.toSeq}:${exported.head}`);
     const contiguous = exported.events.every((e, i) => i === 0 || e.previousEventHash === exported.events[i - 1]!.eventHash);
-    const bundle: IncidentBundle = {
-      type: 'asl-incident-bundle',
-      version: 1,
+    const version = input.version ?? 2;
+    const checkpoints = input.checkpoints ?? [];
+    if (version === 1 && checkpoints.length > 0) {
+      throw new IncidentEvidenceError('a v1 incident bundle cannot carry inclusion evidence; write v2');
+    }
+    const common = {
+      type: 'asl-incident-bundle' as const,
       tenantId: exported.tenantId,
       requestedFromSeq: input.fromSeq,
       requestedToSeq: input.toSeq,
@@ -758,29 +1194,59 @@ export class IncidentService {
       contiguous,
       chainValid: chain.valid,
       anchorMatch,
-      digest: '',
     };
-    const withDigest: IncidentBundle = { ...bundle, digest: bundleDigest(bundle) };
-    const verification = verifyIncidentBundle(withDigest, {
-      publicKey,
-      // The incident artifact is the historical AuditExport shape (v1): this
-      // producer-side self-check opts into the legacy path explicitly. External
-      // verifiers must do the same.
-      allowLegacy: true,
-      ...(anchor !== '' ? { anchorContent: anchor } : {}),
-    });
+
+    let bundle: IncidentBundle;
+    let inclusionStatus: InclusionStatus | undefined;
+    let uncoveredSeqRanges: readonly SeqRange[] = [];
+    let inclusionProofs = 0;
+    let publicKeys: SignaturePublicKeys | undefined;
+    if (version === 2) {
+      const built = buildIncidentInclusion(exported.events, this.eventLog.all(), checkpoints);
+      inclusionStatus = built.status;
+      uncoveredSeqRanges = built.uncoveredSeqRanges;
+      inclusionProofs = built.inclusion.reduce((count, entry) => count + entry.proofs.length, 0);
+      const draft: IncidentBundleDraftV2 = {
+        ...common,
+        version: 2,
+        inclusion: built.inclusion,
+        inclusionStatus: built.status,
+        uncoveredSeqRanges: built.uncoveredSeqRanges,
+        digest: '',
+      };
+      const suite = signatureSuiteFromEnv();
+      const privateKeys = input.privateKeys ?? eventPrivateKeys({ suite });
+      bundle = signIncidentBundle({ ...draft, digest: bundleDigest(draft) }, { suite, privateKeys });
+      publicKeys = publicKeysFromPrivate(privateKeys);
+    } else {
+      const draft: IncidentBundleV1 = { ...common, version: 1, digest: '' };
+      bundle = { ...draft, digest: bundleDigest(draft) };
+    }
+
+    const verification = version === 2
+      ? verifyIncidentBundle(bundle, {
+          publicKeys: publicKeys!,
+          ...(anchor !== '' ? { anchorContent: anchor } : {}),
+        })
+      : verifyIncidentBundle(bundle, {
+          publicKey,
+          // The legacy artifact is the historical AuditExport shape (v1): this
+          // producer-side self-check opts into the legacy path explicitly.
+          allowLegacy: true,
+          ...(anchor !== '' ? { anchorContent: anchor } : {}),
+        });
     if (!verification.valid) {
       // The common cross-process failure is a key mismatch, not corruption:
       // without EVENT_SIGNING_*_PEM each process signs with its own ephemeral
       // key (events.ts), and a verifier in another process cannot check them.
       const keyHint =
         chain.detail === 'signature mismatch' && !process.env.EVENT_SIGNING_PUBLIC_KEY_PEM
-          ? ' (event-signing key mismatch: set EVENT_SIGNING_PRIVATE_KEY_PEM + EVENT_SIGNING_PUBLIC_KEY_PEM on the signing node and in this process, or preserve in the signing process)'
+          ? ' (event-signing key mismatch: set EVENT_SIGNING_PRIVATE_KEY_PEM + EVENT_SIGNING_PUBLIC_KEY_PEM + EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM + EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM on the signing node and in this process, or preserve in the signing process)'
           : '';
       throw new IncidentEvidenceError(`incident bundle failed verification: ${verification.errors.join('; ')}${keyHint}`);
     }
     mkdirSync(dirname(input.outPath), { recursive: true });
-    writeFileSync(input.outPath, `${JSON.stringify(withDigest, null, 2)}\n`, 'utf8');
+    writeFileSync(input.outPath, `${JSON.stringify(bundle, null, 2)}\n`, 'utf8');
 
     const event = this.eventLog.append({
       // The global view records its preservation under the preserving tenant:
@@ -795,20 +1261,30 @@ export class IncidentService {
       result: 'success',
       metadata: {
         phase: 'incident-preservation',
+        version,
         requestedFromSeq: input.fromSeq,
         requestedToSeq: input.toSeq,
         fromSeq: exported.fromSeq,
         toSeq: exported.toSeq,
         events: exported.events.length,
         head: exported.head,
-        digest: withDigest.digest,
+        digest: bundle.digest,
         chainValid: chain.valid,
         anchorMatch,
+        ...(version === 2
+          ? {
+              signatureSuite: bundle.version === 2 ? bundle.signatureSuite : [],
+              inclusionStatus,
+              inclusionCheckpoints: checkpoints.length,
+              inclusionProofs,
+            }
+          : {}),
       },
     });
     return {
       path: input.outPath,
-      digest: withDigest.digest,
+      version,
+      digest: bundle.digest,
       events: exported.events.length,
       fromSeq: exported.fromSeq,
       toSeq: exported.toSeq,
@@ -816,6 +1292,13 @@ export class IncidentService {
       chainValid: chain.valid,
       anchorMatch,
       eventSeq: event.seq,
+      ...(version === 2
+        ? {
+            inclusionStatus,
+            uncoveredSeqRanges,
+            inclusionProofs,
+          }
+        : {}),
     };
   }
 

@@ -1,6 +1,6 @@
 # Ticket 33: incident bundle v2 carries the Ed25519 + ML-DSA-87 suite
 
-Status: open
+Status: done 2026-12-06 on `feat/0.3.0-ticket-28-incident`; gate green; pending merge.
 Area: evidence / incident
 Source: 2026-12-06. Follow-up to ADR-047; target release 0.3.0.
 
@@ -32,12 +32,13 @@ bundle must not be the weak link.
 
 ## Acceptance
 
-- [ ] v2 verifies with both public keys; dropping either fails with the named algorithm.
-- [ ] A tampered body, digest, or per-event signature fails.
-- [ ] `incident preserve` writes v2 and refuses without both private keys.
-- [ ] v1 verifies only with `allowLegacy: true`; a v1 reader refuses v2.
-- [ ] Claims 21 and 39, TM-004, DEPLOYMENT, and the incident runbook name v2.
-- [ ] No new runtime dependency; no key material in the artifact or errors.
+- [x] v2 verifies with both public keys; dropping either fails with the named algorithm.
+- [x] A tampered body, digest, or per-event signature fails.
+- [x] `incident preserve` writes v2 and refuses without both private keys.
+- [x] v1 verifies only with `allowLegacy: true`; an Ed25519-only reader refuses
+      v2 with `missing-public-key: ml-dsa-87`, and an unknown version is refused.
+- [x] Claims 21 and 39, TM-004, DEPLOYMENT, and the incident runbook name v2.
+- [x] No new runtime dependency; no key material in the artifact or errors.
 
 ## Notes
 

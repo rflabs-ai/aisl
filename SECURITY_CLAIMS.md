@@ -745,7 +745,9 @@ most 1,000 leaves); an `asl-evidence-inclusion` artifact carries that signed
 checkpoint plus one inclusion proof per batch event. Per-event inclusion is
 therefore Merkle-bound to the signed root under one post-quantum signature per
 batch, not per-event ML-DSA. A forger must break both algorithms or hold both
-private keys to rewrite an anchor.
+private keys to rewrite an anchor. The incident bundle (`incident preserve`) is
+v2 by default: the same suite signs a digest-covered body, and the optional
+inclusion records bind the bundle's selected events to v3 checkpoint roots.
 
 **Mechanism:** `node:crypto` `generateKeyPairSync('ed25519')`
 (`eventSigningKeyPair`, `src/signing-keys.ts`); `signEventBody` /
@@ -763,7 +765,13 @@ right)`), and audit paths. `verifyCheckpoint` recomputes the root from the
 batch events, so a re-signed wrong root fails. `createInclusionEvidence` /
 `verifyInclusionEvidence` (`src/anchors.ts`) build and check the per-event
 proofs; a proof from another batch, a tampered event, a missing proof, or a
-wrong root fails. Public
+wrong root fails. The incident bundle v2 (`signIncidentBundle` /
+`verifyIncidentBundle`, `src/incident.ts`) signs `canonicalJson(body)` without
+`signatures` over `signatureSuite`, keeps `digest` as sha256 over content
+without `digest`/`signatures`, verifies the suite before per-event Ed25519
+signatures, and verifies each supplied v3 checkpoint's suite plus every proof
+against its signed root. `incident preserve` refuses v2 when either event
+private key is missing; v1 stays behind `allowLegacy`. Public
 keys are distributed via `eventPublicKeys()` (`src/signing-keys.ts`) or the
 `EVENT_SIGNING_PUBLIC_KEY_PEM` / `EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM` vars.
 
@@ -795,6 +803,11 @@ for batch sizes 1..17, a 1,000-leaf batch, a re-signed wrong root, a moved
 batch window, a chained v3 checkpoint, a same-head empty batch, v2/v1
 readability, tampered events, foreign proofs, missing/duplicate/mis-indexed
 proofs, slice verification, and anchored pass-through.
+`tests/h13-incident-bundle-v2.test.ts` (15 cases) covers the v2 suite (both
+keys, each dropped signature, a re-signed tampered event, an Ed25519-only
+reader), preserve refusal without either private key, v1 legacy, full and
+partial inclusion windows, a foreign proof, a re-signed wrong root, a missing
+proof, head binding, and no key material in the artifact or refusals.
 
 **Test:** `tests/m3-evidence-hardening.test.ts`;
 `tests/m18-signature-suite.test.ts`; `tests/signing-keys.test.ts`;
@@ -808,7 +821,10 @@ with `missing-public-key`. Two keys in one process are not two trust domains:
 one signing host holds both private keys until key custody is split. A v3
 checkpoint proves inclusion only for its batch window (at most the most recent
 1,000 events); older events are bound by the hash chain and the signed head,
-not directly by that root. There are no key IDs in 0.2.0, so rotation is a flag
+not directly by that root. An incident bundle v2 inherits that ceiling: only
+the supplied checkpoint batches are proven, events outside them are
+`partial` with the uncovered bundle seq ranges recorded, and a bundle with no
+checkpoint is entirely `partial`. There are no key IDs in 0.2.0, so rotation is a flag
 day: re-sign or re-export artifacts under the new key set. KMS-backed key
 custody, key IDs, and signed-key bundles are HARD-stage items.
 
@@ -920,8 +936,9 @@ upgraded by this claim: it stays Ed25519-only, with no v2 suite and no Merkle
 proof. The evidence artifact is the v2 portable bundle plus an
 `asl-evidence-inclusion` artifact (ticket 27, ADR-047), not the query result.
 The `asl-incident-bundle` from `incident preserve` is a separate artifact with
-its own type, version, and digest; it remains an Ed25519-only evidence
-artifact, and extending it with inclusion evidence is follow-up work.
+its own type, version, and digest; it is v2 by default, carrying the
+Ed25519 + ML-DSA-87 suite and optional v3 checkpoint inclusion proofs (tickets
+33/34), with v1 readable only under `allowLegacy`.
 The
 `audit.export`-implied-by-`query.audit` rule is encoded in two code sites
 (`verifyCapability` and the PDP candidate filter); a future third audit action
@@ -1833,12 +1850,17 @@ throttle window. `lift` clears the freeze only — revoked authority is never
 restored. Evidence-read capabilities survive the bulk revoke and remain
 authorized while frozen, so an incident can be reconstructed and preserved
 during the response. `preserve` pages the ordinary authorized audit export
-past the M6 1000-event cap and writes an `asl-incident-bundle` whose content
-digest, event chain, and Ed25519 signatures verify offline; the event log
-records digest + head + counts, never event content. A filtered view (global
+past the M6 1000-event cap and writes an `asl-incident-bundle` v2 by default:
+the content digest, hybrid suite (Ed25519 + ML-DSA-87), per-event Ed25519
+signatures, and any supplied v3 checkpoint inclusion proofs verify offline;
+v1 stays readable only with `allowLegacy`. The event log records digest + head
++ counts, never event content. A filtered view (global
 incident via `tenantId: '*'`, or a tenant interleaved with other tenants) is
 recorded as non-contiguous and verified per-event (hash + signature + the
 recorded live-chain state + anchor head) instead of requiring slice linkage.
+Inclusion is `full` when every bundle event falls inside a supplied checkpoint
+batch and `partial` (with the uncovered seq ranges) otherwise; no Merkle root
+is ever built over the tenant-filtered set.
 
 **Mechanism:** `src/incident.ts` (ADR-026) + `src/incident-store-pg.ts`
 (migration id 4, `revocation_channel`) + chokepoint edits in `src/pdp.ts`
@@ -1902,6 +1924,11 @@ the record; a tenant-scoped `revoke-cap` record cannot revoke another
 tenant's capability and the operator path refuses a locally registered
 tenant mismatch; `grant()` while frozen registers authority that `evaluate`
 still denies until `lift`.
+`tests/h13-incident-bundle-v2.test.ts` — 15 cases for the v2 suite (both keys,
+each dropped signature, a re-signed tampered event, an Ed25519-only reader),
+preserve refusal without either private key, v1 legacy, full and partial
+inclusion windows, a foreign proof, a re-signed wrong root, a missing proof,
+head binding, and no key material in the artifact or refusals.
 `tests/h13-revocation-pg.test.ts` — migration DDL static invariants
 (append-only privilege, no RLS, constrained scope, no secrets) and the live
 scratch-DB suite (two-instance broadcast, `app_rw` UPDATE/DELETE refusal,
@@ -2210,7 +2237,10 @@ post-quantum signature per batch, not per-event ML-DSA. A v2 checkpoint
 carries the Ed25519 + ML-DSA-87 suite and every entry must verify; its digest
 covers the full artifact, so the previous checkpoint's signatures are bound
 into the chain (Claim 8 owns the mechanism detail). A v1 checkpoint is legacy
-and verifies only with `allowLegacy: true`. Anchor publication
+and verifies only with `allowLegacy: true`. An incident bundle v2 carries the
+same suite over its digest-covered content and, when v3 checkpoints are
+supplied, their inclusion proofs; a bundle with no checkpoint (or a window
+outside every batch) is `partial` and names the uncovered seq ranges. Anchor publication
 never blocks an evidence append, and a failing witness is loud (counters +
 fixed-label error) rather than silent. Legal holds are signed
 `evidence.hold`/`evidence.release` events replayed into a tenant-bound ledger;
@@ -2224,6 +2254,10 @@ env-only bearer token never logged; `parseAnchorLines`,
 existing event key set (v2: Ed25519 + ML-DSA-87, suite in the signed body;
 v3: the same suite plus `merkleRoot`/`batchFromSeq`/`batchToSeq`/`leafCount`;
 `createInclusionEvidence`/`verifyInclusionEvidence`),
+`src/incident.ts` (`signIncidentBundle`/`verifyIncidentBundle`: v2 digest,
+suite, per-event signatures, then checkpoint inclusion; `buildIncidentInclusion`
+proves bundle events against the full-chain batch and records `full`/`partial`
+plus uncovered ranges),
 `src/merkle.ts` (RFC 6962 leaf/node hashing and audit paths over
 `node:crypto` SHA-256 only; `MAX_MERKLE_BATCH` = 1,000),
 `fetchWitnessHeads` shape-validates the witness response
@@ -2279,7 +2313,9 @@ from seq 0**; a tenant slice must be anchored per-event (slice bundles verify
 with `contiguous: false` semantics via `verifyBundle`). A v3 checkpoint's
 inclusion proofs cover only its batch window (the most recent 1,000 events
 when a longer interval elapses); events outside the window are bound by the
-hash chain to the signed head, not directly by the root. A v1 checkpoint is
+hash chain to the signed head, not directly by the root. An incident bundle v2
+has the same window ceiling: only supplied checkpoint batches are proven, and
+`partial` records the uncovered bundle seq ranges. A v1 checkpoint is
 legacy and refused without `allowLegacy: true`; the v2/v3 dual-algorithm
 mechanism and its residual are Claim 8's. The HTTP witness
 protocol has no paging above 100,000 heads (`ponytail:` upgrade path named).

@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionManager } from '../src/session-manager.ts';
 import { issueCapability } from '../src/capability.ts';
-import { eventPublicKey } from '../src/events.ts';
+import { eventPublicKeys } from '../src/signing-keys.ts';
 import { authorizationRoot } from '../src/pdp.ts';
 import { RestApi } from '../src/rest-api.ts';
 import { createMockIdP, testWorld, mockAuth, testUser } from '../src/testing.ts';
@@ -560,15 +560,18 @@ describe('H13: evidence preservation and reconstruction', () => {
       const bytes = readFileSync(outPath, 'utf8');
       const parsed = JSON.parse(bytes) as IncidentBundle;
       assert.equal(parsed.type, 'asl-incident-bundle');
-      assert.equal(parsed.digest, bundleDigest(parsed));
+      assert.equal(parsed.version, 2);
+      assert.deepEqual(bundleDigest(parsed), parsed.digest);
       // The bundle covers the chain as of preservation; the preserve event itself is appended after.
       assert.equal(parsed.head, lastHash);
       assert.equal(parsed.toSeq, lastSeq);
       assert.equal(world.eventLog.all().at(-1)!.action, 'incident.preserve');
 
-      const verified = verifyIncidentBundle(parsed, { publicKey: eventPublicKey(), allowLegacy: true });
+      const verified = verifyIncidentBundle(parsed, { publicKeys: eventPublicKeys() });
       assert.equal(verified.valid, true, verified.errors.join('; '));
       assert.equal(verified.digestMatches, true);
+      assert.equal(verified.suiteValid, true);
+      assert.equal(verified.inclusionStatus, 'partial');
 
       const preserveEvent = world.eventLog.all().filter((e) => e.action === 'incident.preserve').at(-1);
       const meta = preserveEvent?.metadata as { digest?: string; events?: number; head?: string } | undefined;
@@ -657,13 +660,13 @@ describe('H13: evidence preservation and reconstruction', () => {
         ...parsed,
         events: parsed.events.map((e, i) => (i === 0 ? { ...e, decision: e.decision === 'allow' ? 'deny' : 'allow' } : e)),
       };
-      const verified = verifyIncidentBundle(tampered, { publicKey: eventPublicKey(), allowLegacy: true });
+      const verified = verifyIncidentBundle(tampered, { publicKeys: eventPublicKeys() });
       assert.equal(verified.valid, false);
 
       // A bundle whose digest no longer matches its content is refused too.
       const reDigested: IncidentBundle = { ...tampered, digest: bundleDigest(tampered) };
-      assert.equal(verifyIncidentBundle(reDigested, { publicKey: eventPublicKey(), allowLegacy: true }).digestMatches, true);
-      assert.equal(verifyIncidentBundle(reDigested, { publicKey: eventPublicKey(), allowLegacy: true }).valid, false);
+      assert.equal(verifyIncidentBundle(reDigested, { publicKeys: eventPublicKeys() }).digestMatches, true);
+      assert.equal(verifyIncidentBundle(reDigested, { publicKeys: eventPublicKeys() }).valid, false);
     } finally {
       cleanup();
     }
@@ -754,7 +757,7 @@ describe('H13: evidence preservation and reconstruction', () => {
         outPath,
       });
       assert.ok(result.events >= 2);
-      const verified = verifyIncidentBundle(JSON.parse(readFileSync(outPath, 'utf8')) as IncidentBundle, { publicKey: eventPublicKey(), allowLegacy: true });
+      const verified = verifyIncidentBundle(JSON.parse(readFileSync(outPath, 'utf8')) as IncidentBundle, { publicKeys: eventPublicKeys() });
       assert.equal(verified.valid, true, verified.errors.join('; '));
       // The preservation event itself stays retrievable under the preserving tenant.
       const preserveEvent = world.eventLog.all().filter((e) => e.action === 'incident.preserve').at(-1);

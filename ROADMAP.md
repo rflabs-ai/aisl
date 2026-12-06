@@ -579,11 +579,13 @@ Propagation is pull-on-decision — throttled on `authorize` (default 1 s ≤ th
 5 s target), forced on `issue`; a fresh node replays from cursor 0 and
 reconstructs freeze + revocation state; a channel outage still engages locally
 and reports `broadcastOk: false`. `preserve` pages past M6's silent
-1000-event cap into an independently verifiable `asl-incident-bundle`
-(digest + offline chain/signature verification + anchor check) and records
-only digest + head + counts; `reconstruct` summarizes the same authorized
-slice. Tests-first: `tests/h13-incident-response.test.ts` (22) + the
-PG-channel suite (3 live, skip cleanly). Residuals per ADR-026: poll-based
+1000-event cap into an independently verifiable `asl-incident-bundle` v2
+(hybrid Ed25519 + ML-DSA-87 suite, optional v3 checkpoint inclusion proofs;
+digest + offline chain/signature/inclusion verification + anchor check) and
+records only digest + head + counts; `reconstruct` summarizes the same
+authorized slice. Tests-first: `tests/h13-incident-response.test.ts` (29),
+`tests/h13-incident-bundle-v2.test.ts` (15, tickets 33/34) + the PG-channel
+suite (3 live, skip cleanly). Residuals per ADR-026: poll-based
 propagation, a channel writer can freeze (DoS is the H15 accepted trade),
 single-node freeze state is in-memory (durability is the Postgres channel's),
 and the ROADMAP residual — incident response slower than the attack — is

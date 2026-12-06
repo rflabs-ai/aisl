@@ -573,21 +573,28 @@ process, and the CLI says so.
    incident path; the ordinary `DELETE /v1/sessions/:id` is node-local
    (single-node REST posture) and does not publish to the channel.
 5. **Preserve evidence:**
-   `node src/cli.ts incident preserve <tenantId | *> <fromSeq> <toSeq> [outPath]`
+   `node src/cli.ts incident preserve <tenantId | *> <fromSeq> <toSeq> [outPath] [--checkpoint <path>]...`
    — pages the authorized audit export past the 1000-event cap, verifies the
-   bundle offline, writes `asl-incident-bundle` JSON (digest + head inside),
-   and records an `incident.preserve` event with digest + head + counts only.
-   Archive the artifact; it verifies offline with `verifyIncidentBundle` +
-   the event public key (and against the anchor when the window reaches the
-   head). `*` is the global-incident view (`engage global` evidence).
+   bundle offline, writes `asl-incident-bundle` v2 by default (content digest,
+   Ed25519 + ML-DSA-87 suite signature, per-event Ed25519 signatures), and
+   records an `incident.preserve` event with digest + head + counts only.
+   Each `--checkpoint` takes a v3 `asl-anchor-checkpoint` and adds one
+   `inclusion` record: proofs for the bundle events inside that checkpoint's
+   batch, built from the full chain batch (never from the tenant-filtered
+   slice). `inclusionStatus` is `full` when every bundle event is covered,
+   otherwise `partial` with the uncovered bundle seq ranges. Events outside
+   every supplied batch are bound by the chain and per-event signatures only.
+   `*` is the global-incident view (`engage global` evidence).
+   Archive the artifact; it verifies offline with `verifyIncidentBundle` plus
+   `eventPublicKeys()` (both suite keys and the Ed25519 per-event key) and the
+   checkpoint proofs. A v1 bundle is readable only with `allowLegacy: true`
+   plus the Ed25519 key; v2 refuses without the ML-DSA key.
    **Precondition:** the operator process must share the event key set
    with the signing node - set `EVENT_SIGNING_PRIVATE_KEY_PEM` +
    `EVENT_SIGNING_PUBLIC_KEY_PEM` + `EVENT_SIGNING_MLDSA_PRIVATE_KEY_PEM` +
    `EVENT_SIGNING_MLDSA_PUBLIC_KEY_PEM` on both. Without them each process
-   signs with an ephemeral key and preserve refuses fail-closed with a
-   `signature mismatch` (and says so in the error). The incident bundle itself
-   is the historical AuditExport shape (Ed25519-only): it is not a v2 bundle,
-   and external verification opts into `allowLegacy: true` explicitly.
+   signs with an ephemeral key; preserve refuses v2 fail-closed naming the
+   missing algorithm (or the chain verifies under the wrong key and says so).
 6. **Reconstruct:** `node src/cli.ts incident report <tenantId | *> <fromSeq>
    <toSeq>` — decision counts by deny reason, revocation/freeze counts,
    actors, time bounds; `*` for global-incident evidence.

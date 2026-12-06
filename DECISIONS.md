@@ -3392,7 +3392,7 @@ dependency is added.
 
 ## ADR-047: A v3 checkpoint binds a Merkle batch root, and AuditExport is not evidence
 
-**Status:** accepted 2026-12-03. Implements ticket 27; the phase-2 trigger named in ADR-046 and ticket 24.
+**Status:** accepted 2026-12-03; extended 2026-12-06 by tickets 33/34 (incident bundle v2 suite and inclusion). Implements ticket 27; the phase-2 trigger named in ADR-046 and ticket 24.
 
 **Context:** ADR-046 left per-event authenticity Ed25519-only because ML-DSA-87
 is 4,627 bytes per signature (about 72x Ed25519) and an ML-DSA operation on
@@ -3481,3 +3481,15 @@ though it is Ed25519-only and has no bundle suite.
   view would either sign a moving window or need a second signing key on the
   query path, and it still would not be the bundle. Deprecating it as evidence
   is the honest contract.
+
+**Update 2026-12-06 (tickets 33/34):** decision 6's "Ed25519-only for now"
+ceiling is closed for the incident bundle. `asl-incident-bundle` v2 carries
+the Ed25519 + ML-DSA-87 suite over `canonicalJson(body)` (digest included,
+signatures excluded); `digest` remains sha256 over content without
+`digest`/`signatures`; per-event signatures stay Ed25519. `incident preserve`
+writes v2 by default and refuses without both private keys. Repeatable
+`--checkpoint <path>` embeds one inclusion record per supplied v3 checkpoint,
+with proofs for the bundle events inside that batch built from the full-chain
+batch (never a Merkle root over the tenant-filtered set). The bundle records
+`inclusionStatus: full | partial` and the uncovered bundle seq ranges; v1
+stays legacy behind `allowLegacy`. See Claims 19, 21, 35, and 39.

@@ -398,7 +398,11 @@ release flow is gate → sign → verify-before-start:
    `signature-suite-mismatch` / `legacy-refused` / `not-a-build-manifest`.
    A start script in a controlled
    deployment runs this before boot; refusal is a stop condition, not a
-   warning.
+   warning. **Distribution limit:** the manifest covers the tracked source
+   tree, not the npm tarball. The tarball ships only `artifacts/sbom.json`;
+   publish the public keys and fingerprints with the GitHub release, and verify
+   the npm tarball with the registry integrity (and npm provenance where
+   available), not with `build verify`.
 4. **Key custody:** dev keys via `npm run build:keygen` into gitignored
    `.build-keys/` (four files: Ed25519 private/public and ML-DSA-87
    private/public). The production release key set lives OUTSIDE the repo (CI

@@ -745,7 +745,11 @@ most 1,000 leaves); an `asl-evidence-inclusion` artifact carries that signed
 checkpoint plus one inclusion proof per batch event. Per-event inclusion is
 therefore Merkle-bound to the signed root under one post-quantum signature per
 batch, not per-event ML-DSA. A forger must break both algorithms or hold both
-private keys to rewrite an anchor. The incident bundle (`incident preserve`) is
+private keys to rewrite an anchor. Against a quantum adversary, Ed25519 falls
+to Shor's algorithm, so the post-quantum guarantee is ML-DSA-87 alone. Ed25519
+has no known classical break as of 2026-12-06; NSA CNSA 2.0 excludes EdDSA and
+NIST IR 8547 deprecates it after 2030 and disallows it after 2035, which is a
+compliance and deprecation signal, not a break. The incident bundle (`incident preserve`) is
 v2 by default: the same suite signs a digest-covered body, and the optional
 inclusion records bind the bundle's selected events to v3 checkpoint roots.
 
@@ -828,7 +832,9 @@ checkpoint is entirely `partial`. There are no key IDs in 0.3.0, so rotation is 
 day: re-sign or re-export artifacts under the new key set. KMS-backed key
 custody, key IDs, and signed-key bundles are HARD-stage items.
 
-**Residual risk:** both algorithms broken, or both private keys held. A signing
+**Residual risk:** both algorithms broken, or both private keys held. Against a
+quantum adversary the PQ barrier is ML-DSA-87 alone: Shor's algorithm breaks
+Ed25519, so the classical half is not a second post-quantum guarantee. A signing
 key in process memory without hardware backing is exposed to any attacker with
 host access at the moment of signing. A break of Ed25519 alone does not forge a
 v2 bundle, a v3 checkpoint, or an inclusion proof, and a break of ML-DSA-87

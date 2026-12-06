@@ -3358,7 +3358,12 @@ dependency is added.
 
 - A v2 anchor is forged only by breaking both algorithms or holding both
   private keys. The two keys are one signing host and one key directory in
-  0.2.0: this is not two trust domains, and the claims say so.
+  0.3.0: this is not two trust domains, and the claims say so. Against a
+  cryptographically relevant quantum adversary, Ed25519 is broken by Shor's
+  algorithm, so the post-quantum guarantee rests on ML-DSA-87 alone. This is a
+  compliance and defense-in-depth migration, not a response to a classical
+  Ed25519 break: NSA CNSA 2.0 excludes EdDSA, and NIST IR 8547 deprecates it
+  after 2030 and disallows it after 2035.
 - A verifier must hold both public keys. A missing key is a refusal
   (`missing-public-key`), never "valid, unchecked".
 - A v2 artifact is not readable by the 0.1.x binary. Verifiers must be

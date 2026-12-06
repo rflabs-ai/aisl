@@ -5,63 +5,87 @@ projects ship something they cannot support.
 
 | Release | Meaning | Status |
 | --- | --- | --- |
-| **Source** | someone can clone, read, build and run it | **released 0.1.2** (2026-11-24) |
-| **Package** | `npm i @kcpatt27/aisl` works | **released 0.1.2** (ships compiled `dist/`; `aisl demo` wants a git checkout) |
+| **Source** | someone can clone, read, build and run it | **released 0.3.0** (2026-12-06), tag `v0.3.0` at `b5d91da` |
+| **Package** | `npm i @kcpatt27/aisl` works | 0.2.0 published; 0.3.0 tagged, npm publish pending (operator-owned) |
 | **Service** | someone else runs it exposed to a network | **conditionally ready**: an embedder must wire `RestApi`; no `serve` command, no CLI host, and in-process TLS is absent |
 
 ---
 
-## Source release — released 0.1.2
+## Source release - released 0.3.0
 
-- [x] `npm run typecheck && npm test`: 857 pass, 0 fail, 22 Postgres skips (879 tests)
-- [x] `npm run demo` and `npm run benchmark` run clean; SLO block passes
-- [x] `LICENSE` — Apache-2.0 with the patent grant
-- [x] `SECURITY.md` — private reporting, scope, and an explicit out-of-scope list
-- [x] `README.md` — opens with what this is *and is not*, before any capability claim
-- [x] `BRAND.md` — name, copy hierarchy, and why every other name was rejected
-- [x] `docs/PILOT.md` + `docs/pilot.html` — the design-partner offer
-- [x] `docs/PILOT-TARGETS.md` — 50 organizations, ranked by reply likelihood
-- [x] Safety gates 1, 2, 3 — evidence in `docs/SAFETY-2026-11-01.md`,
-      tickets in `docs/safety/`
-- [x] `node scripts/pack-release.mjs` - 273 entries, 2.9 MB, forbidden: none.
-      Refuses on a token-shaped string or a local absolute path, and packs with
-      `git archive`, so gitignored files cannot leak in
-- [x] CI green on Node 22 and 24 (the `verify` workflow)
-- [x] **Pushed to the org remote** — `rflabs-ai/aisl`, public since 2026-11-24.
+- [x] `npm run typecheck && npm test`: 983 tests, 961 pass, 0 fail, 22
+      Postgres/Docker-mode skips (2026-12-06)
+- [x] Full Postgres 16 serial (`--test-concurrency=1`): 997 tests, 996 pass,
+      0 fail, 1 environment skip (restore rehearsal needs `RESTORE_DATABASE_URL`)
+- [x] `npm run demo` and `npm run benchmark` run clean; the SLO block passes;
+      the benchmark records the v3 Merkle and incident bundle v2 costs
+- [x] `node scripts/pack-release.mjs`: 298 entries, 5.2 MB source archive,
+      forbidden: none
+- [x] Signed build manifest: `artifacts/build-manifest.json` +
+      `build-manifest.sig.json`, Ed25519 + ML-DSA-87, `build verify` passes
+- [x] Tag `v0.3.0` at `b5d91da`; `main` and the tag are pushed to `github`
+- [x] Tags: `v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, `v0.3.0`
 
-## Package release — released 0.1.2
+0.3.0 is the breaking evidence-format release: v3 checkpoints are the default,
+the incident bundle is v2 (hybrid suite plus optional checkpoint inclusion), and
+`AuditExport` is deprecated as evidence. A 0.2.0 reader refuses v3 and incident
+bundle v2; upgrade verifiers before signers write them.
 
-The tarball is correct and the installed CLI runs from it.
+## Package release - 0.2.0 published; 0.3.0 pending
 
-- [x] `files` allowlist: 155 files, about 375.5 kB packed (about 1.4 MB unpacked).
-      Ships `dist`, `src`, `bin`, `tools/manifests`, `security-attacks`,
+The 0.3.0 tarball is ready and the installed CLI passes the packaging test.
+
+- [x] `files` allowlist: 161 files, 1.66 MB unpacked, 427 kB packed. Ships
+      `dist`, `src`, `bin`, `tools/manifests`, `security-attacks`,
       `security-fixtures`, `tests/fixtures/policy`, `artifacts/sbom.json`, and
-      `npm-shrinkwrap.json` (npm never publishes `package-lock.json`, so the
-      shrinkwrap is the lockfile that ships). Ships `LICENSE`, `NOTICE`,
-      `README.md`, `SECURITY.md`. No `docs/`, `PROMPTS/`, `security-tests/`,
-      `.build-keys/`, or `.scratch/`. `dist/` is gitignored and generated.
+      `npm-shrinkwrap.json`. Ships `LICENSE`, `NOTICE`, `README.md`,
+      `SECURITY.md`. No `docs/`, `PROMPTS/`, `security-tests/`, `.build-keys/`,
+      or `.scratch/`.
 - [x] Extracted tarball runs: `node node_modules/aisl/bin/aisl.mjs demo` exits
-      0 from the installed layout (also asserted offline in
+      0 from the installed layout (asserted in
       `tests/packaging-installed-cli.test.ts`).
-- [x] **Compiled output.** `tsconfig.build.json` emits `dist/` with
-      `tsc`, which rewrites the source tree's `.ts` import specifiers to `.js`;
-      `bin/aisl.mjs` launches `../dist/cli.js`. Development stays buildless
-      (`node src/cli.ts demo`). No new runtime dependency: `typescript` was
-      already a devDependency. See ADR-044.
-- [x] `npm publish` as `@kcpatt27/aisl@0.1.2` (2026-11-24; scoped public; the
-      unscoped `aisl` name collides with the existing `asl` package and is
-      refused by the registry)
-- [x] Tag `v0.1.0` (2026-11-17); `v0.1.1` (2026-11-24); `v0.1.2` (2026-11-24).
+- [x] `npm publish` as `@kcpatt27/aisl@0.2.0` (2026-12-03); 0.3.0 is not yet
+      published.
+- [ ] `npm publish` as `@kcpatt27/aisl@0.3.0` from tag `v0.3.0` (operator).
 
-Known, and not a packaging defect: `aisl demo` sections 20-21 digest the
-committed tree (`git ls-files`, ADR-024), so a `node_modules` copy with no
-`.git` around it starts the CLI but ends the demo with exit 1. Give it a
-repository, or use a command that does not run the supply-chain gate.
+**Manifest limit:** the signed build manifest covers the tracked source tree,
+not the npm tarball. The tarball ships only `artifacts/sbom.json`; it does not
+ship `build-manifest.json`, its sidecar, or the public keys. Publish the public
+keys and fingerprints with the GitHub release, verify the tarball with the
+registry integrity, and use npm provenance if the publisher supports it. Do not
+claim the build manifest verifies the npm tarball.
 
-Not a blocker for outreach. It *is* the blocker for wiring raven, because the
-Pi needs a way to run `verifyUpdate` (see `PROMPTS/M18-federation-project-raven.md`).
+**Post-tag docs:** the crypto-posture and release-readiness corrections in this
+file landed after `v0.3.0` was tagged. The signed source release is the tag; the
+corrections are on `main` for 0.3.1. If the package must carry the manifest and
+keys, cut 0.3.1 rather than moving `v0.3.0`.
 
-## Service release — conditionally ready
+## Crypto posture (2026-12-06)
+
+- **Ed25519 is not known broken classically.** NSA PP-26-4956 excludes EdDSA
+  from CNSA 2.0; NIST IR 8547 deprecates the EdDSA family after 2030 and
+  disallows it after 2035. The migration is a compliance and deprecation
+  response, not a break response.
+- **Do not claim CNSA 2.0 compliance.** EdDSA is not approved in CNSA 2.0.
+  ML-DSA-87 is the approved signature algorithm, and it is what carries the
+  post-quantum guarantee. Against a quantum adversary Ed25519 falls to Shor's
+  algorithm, so the hybrid suite is not a two-algorithm post-quantum guarantee.
+- **Per-event signatures are Ed25519 and not post-quantum.** The PQ binding is
+  the bundle, checkpoint, incident bundle, manifest, descriptor, grant, and the
+  v3 inclusion proofs.
+- **One key directory is one trust domain.** The release manifest uses the
+  dev-key tier documented in `DEPLOYMENT.md`: working copy in `.build-keys/`,
+  encrypted backup on `F:`; a production key ceremony (HSM/KMS, dual control)
+  remains a HARD-stage item.
+- **Lattice research is monitored, not a release blocker.** The December 2026
+  papers target ML-DSA; no break was found, and the CIRG assessment puts the
+  attack cost out of reach. Keep ML-DSA-87.
+- **Daybreak is not a post-quantum product.** OpenAI's Daybreak is a
+  cybersecurity product line. The "paid to fear monger" allegation is
+  unresolved: lobbying is reported, but no funding or paid placement was
+  verified.
+
+## Service release - conditionally ready
 
 From safety ticket 04. Both items are closed in code:
 
@@ -80,21 +104,21 @@ a reverse proxy that owns rate limits.*
 
 ## When you flip it
 
-The order matters, and the last step is the least urgent.
+The source tag exists; the package publish and announcement are the remaining
+operator steps.
 
-1. `npm publish` (the tarball is verified: 155 files, about 375.5 kB, and the
-   extracted CLI runs). `prepublishOnly` runs typecheck, tests, and the build,
-   so a publish cannot ship a `dist` older than the source.
-2. `git tag v<version>` after the publish (tags so far: `v0.1.0`, `v0.1.1`, `v0.1.2`).
-3. `git push` to the org remote.
+1. `npm publish` from tag `v0.3.0`. `prepublishOnly` runs typecheck, tests, and
+   the build, so a publish cannot ship a `dist` older than the source.
+2. Create the GitHub release with the public keys/fingerprints and the manifest,
+   and state the tarball/manifest limit above.
+3. Update the notes-vault `RELEASES.md` row (operator-owned).
 4. Clean-clone test in a temp directory: clone, install, `npm run demo`,
    `npm test`. This is the closest thing to a stranger who will not read the
    docs.
 5. Announce, then send five pilot messages the same day.
 
-If the week gets tight, the order of importance is: publish the tarball, tag the
-repo, write the announcement, push. Nothing about the release depends on the
-push.
+If the week gets tight, the order of importance is: publish the tarball, write
+the release notes with the honest residuals, then announce.
 
 ## What "done" means here
 

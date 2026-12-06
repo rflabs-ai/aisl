@@ -218,7 +218,11 @@ event containing principal, actor, action, resource, decision, deny reason,
 policy id, capability id, and result.
 
 **Mechanism:** `authorize()` appends before returning and has no early-return
-path that skips it; the event log is the only sink.
+path that skips it; the event log is the only sink. The returned decision
+carries the appended event's `eventHash` as `decisionId` (its `seq` as the
+fallback), so a gate adapter can join a tool-call transcript to the exact
+decision record; when the append itself fails the deny carries no id rather
+than a synthetic one (ticket 28).
 
 **Threat model:** TM-004.
 

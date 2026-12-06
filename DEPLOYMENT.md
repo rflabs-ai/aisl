@@ -221,6 +221,15 @@ when given `tls: { key, cert }`.
   the resolver maps verified tokens onto — tokens decide *who*; the
   registration decides *what they may reach*. `X-*` identity headers are
   ignored by construction.
+- **Authorize response (ticket 28):** `POST /v1/authorize` takes
+  `{action, resourceId, params?}`. The tenant and principal come from the
+  verified bearer token; a body-supplied tenant or principal is dropped by the
+  whitelist and cannot widen the decision. Allow returns
+  `{decision, reason, capabilityId, decisionId}`; deny returns
+  `{denyReason, reason, decisionId}` and never carries a capability id.
+  `decisionId` is the appended authorization event's hash (seq fallback), so a
+  harness transcript can be joined to the evidence record. A client must treat
+  any non-allow response, a failed call, or a timeout as a refusal.
 - **Credential contract (H2, ADR-028):** the IdP must issue access tokens with
   `sub`, `exp`, `iat`, and `jti`. ASL refuses anything else, refuses a declared
   lifetime above `maxTokenLifetimeSec` (default 1 h; the configured ceiling is

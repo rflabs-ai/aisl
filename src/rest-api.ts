@@ -510,7 +510,27 @@ export class RestApi {
       resourceId,
       params,
     });
-    if (decision.decision === 'allow') return { status: 200, body: { decision: decision.decision, reason: decision.reason } };
-    return { status: 403, body: { denyReason: decision.denyReason ?? 'no-capability', reason: decision.reason } };
+    // Ticket 28: allow carries the capability id and both carry the appended
+    // decision event's id. A deny never carries a capability id, even if a
+    // faulty decision object tried to supply one.
+    if (decision.decision === 'allow') {
+      return {
+        status: 200,
+        body: {
+          decision: decision.decision,
+          reason: decision.reason,
+          ...(decision.capabilityId !== undefined ? { capabilityId: decision.capabilityId } : {}),
+          ...(decision.decisionId !== undefined ? { decisionId: decision.decisionId } : {}),
+        },
+      };
+    }
+    return {
+      status: 403,
+      body: {
+        denyReason: decision.denyReason ?? 'no-capability',
+        reason: decision.reason,
+        ...(decision.decisionId !== undefined ? { decisionId: decision.decisionId } : {}),
+      },
+    };
   }
 }

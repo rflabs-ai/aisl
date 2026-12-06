@@ -46,7 +46,7 @@ import {
   type InclusionProof,
 } from './anchors.ts';
 import { verifyMerkleInclusion } from './merkle.ts';
-import { eventPrivateKeys } from './signing-keys.ts';
+import { eventPrivateKeys, eventPublicKeys } from './signing-keys.ts';
 import {
   assertSuitePolicy,
   canonicalSuite,
@@ -741,7 +741,7 @@ export function verifyIncidentBundle(
 
   const authenticity: string[] = [];
   const ed25519 = publicKeys.ed25519;
-  if (bundle.version === 2 && ed25519 === undefined) {
+  if (ed25519 === undefined) {
     authenticity.push('missing-public-key: ed25519 (per-event signatures remain Ed25519)');
   }
   for (let i = 0; i < events.length; i++) {
@@ -1217,7 +1217,10 @@ export class IncidentService {
       const suite = signatureSuiteFromEnv();
       const privateKeys = input.privateKeys ?? eventPrivateKeys({ suite });
       bundle = signIncidentBundle({ ...draft, digest: bundleDigest(draft) }, { suite, privateKeys });
-      publicKeys = publicKeysFromPrivate(privateKeys);
+      // Self-check against the deployment's configured public keys, not only the
+      // halves derived from the private keys, so a stale public env fails here
+      // rather than at the external verifier.
+      publicKeys = { ...publicKeysFromPrivate(privateKeys), ...eventPublicKeys() };
     } else {
       const draft: IncidentBundleV1 = { ...common, version: 1, digest: '' };
       bundle = { ...draft, digest: bundleDigest(draft) };

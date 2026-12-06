@@ -298,6 +298,10 @@ describe('incident bundle v2: suite', () => {
       const accepted = verifyIncidentBundle(bundle, { publicKey: ed, allowLegacy: true });
       assert.equal(accepted.valid, true, accepted.errors.join('; '));
       assert.equal(accepted.legacy, true);
+
+      const noKey = verifyIncidentBundle(bundle, { allowLegacy: true });
+      assert.equal(noKey.valid, false, 'no Ed25519 key must be a refusal, not valid-unchecked');
+      assert.ok(noKey.errors.some((error) => error.includes('missing-public-key: ed25519')));
     } finally {
       cleanup();
     }

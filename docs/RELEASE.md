@@ -24,6 +24,8 @@ projects ship something they cannot support.
 - [x] Signed build manifest: `artifacts/build-manifest.json` +
       `build-manifest.sig.json`, Ed25519 + ML-DSA-87, `build verify` passes
 - [x] Tag `v0.3.0` at `b5d91da`; `main` and the tag are pushed to `github`
+- [x] GitHub release: https://github.com/rflabs-ai/aisl/releases/tag/v0.3.0
+      (2026-12-06; public keys, manifest, and sidecar attached)
 - [x] Tags: `v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0`, `v0.3.0`
 
 0.3.0 is the breaking evidence-format release: v3 checkpoints are the default,

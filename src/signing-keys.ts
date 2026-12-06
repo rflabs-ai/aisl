@@ -185,6 +185,24 @@ export function eventPublicKeys(env: NodeJS.ProcessEnv = process.env): Signature
 }
 
 /**
+ * Event private keys exactly as configured: no generation, no ephemeral
+ * fallback. An evidence writer that must not mint an unverifiable artifact
+ * calls this and refuses when an entry is absent.
+ */
+export function eventPrivateKeys(
+  options: { suite?: readonly SignatureAlgorithm[]; env?: NodeJS.ProcessEnv } = {},
+): SignaturePrivateKeys {
+  const env = options.env ?? process.env;
+  const suite = options.suite ?? signatureSuiteFromEnv(env);
+  const keys: SignaturePrivateKeys = {};
+  for (const algorithm of suite) {
+    const pem = nonEmpty(env[EVENT_PRIVATE_ENV[algorithm]]);
+    if (pem !== undefined) keys[algorithm] = readPrivate(pem, algorithm);
+  }
+  return keys;
+}
+
+/**
  * Build/release signing material. Partial by design: a caller that requires a
  * pair checks for it and fails closed. Keys are read for the write suite.
  */

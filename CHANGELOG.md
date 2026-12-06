@@ -27,6 +27,27 @@ See ADR-047 and ticket 27. No package release is cut by these changes.
 - **`verifyCheckpoint` recomputes the v3 root** from the batch events, so a
   host attacker who holds the signing keys and re-signs a wrong root still
   fails.
+- **`asl-incident-bundle` v2 carries the Ed25519 + ML-DSA-87 suite.** The
+  bundle signs `canonicalJson(body)` where the body excludes `signatures` and
+  includes `digest` and `signatureSuite`; `digest` stays sha256 over content
+  without `digest`/`signatures`, and per-event signatures stay Ed25519.
+  `verifyIncidentBundle` dispatches on version: v2 verifies digest, suite
+  (every entry required), then per-event signatures; v1 stays legacy behind
+  `allowLegacy`. `incident preserve` writes v2 by default and refuses without
+  both private keys.
+- **`incident preserve` can embed v3 checkpoint inclusion proofs.** Repeatable
+  `--checkpoint <path>` adds one `inclusion` entry per checkpoint with proofs
+  for the bundle events inside its batch, built from the full-chain batch.
+  The bundle records `inclusionStatus: full | partial` and the uncovered seq
+  ranges. Verification checks the checkpoint suite, every proof against the
+  signed root and event hash, and the head binding; a foreign proof, wrong
+  root, or missing in-batch proof fails. The benchmark records bundle size and
+  verify time at 1,000 events.
+- **The authorize response carries a stable `decisionId` (ticket 28).** Allow
+  returns `{decision, reason, capabilityId, decisionId}`; deny returns
+  `{denyReason, reason, decisionId}` and never a capability id. `decisionId`
+  is the appended decision event's hash (seq fallback), so a gate adapter can
+  join its transcript to the evidence record.
 
 ### Changed
 

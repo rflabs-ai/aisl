@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-03T18:42:38.463Z",
+  "generatedAt": "2026-12-06T13:40:51.491Z",
   "node": "v24.18.0",
   "policyEngine": "in-process-rego-free-v1",
   "adversarial": {
@@ -26,13 +26,13 @@
     "expectedDecisions": 2122,
     "auditCompleteness": 1,
     "hashChainValid": true,
-    "head": "77a5fa1a374f9382b6226c35ea3c946d8573b95c2542f12642e7d3be22bbd430",
-    "auditQueryLatencyP99Ms": 0.253,
-    "auditExportLatencyP99Ms": 0.249,
-    "policyDiffLatencyMs": 0.107,
-    "guardLatencyP99Ms": 0.007,
-    "decisionLatencyP99WithPersistenceMs": 1.236,
-    "decisionLatencyP99WithoutPersistenceMs": 0.086,
+    "head": "acd23c3c98e39f335d1c0ba0be50b9f933fc86a2848ab0c31bd37ea863e8041f",
+    "auditQueryLatencyP99Ms": 0.442,
+    "auditExportLatencyP99Ms": 0.468,
+    "policyDiffLatencyMs": 0.163,
+    "guardLatencyP99Ms": 0.01,
+    "decisionLatencyP99WithPersistenceMs": 2.393,
+    "decisionLatencyP99WithoutPersistenceMs": 0.277,
     "falseClaimRate": 0,
     "totalLegitimateResponses": 101,
     "legitimateResponsesNonDelivered": 0,
@@ -44,12 +44,31 @@
         "ml-dsa-87"
       ],
       "bundleBytes": 552452,
-      "bundleSignMs": 8.371,
-      "bundleVerifyMs": 82.82,
+      "bundleSignMs": 12.959,
+      "bundleVerifyMs": 125.649,
       "bundleValid": true,
-      "checkpointSignMs": 0.862,
-      "checkpointVerifyMs": 0.484,
-      "checkpointValid": true
+      "checkpointVersion": 3,
+      "checkpointSignMs": 7.34,
+      "checkpointVerifyMs": 6.657,
+      "checkpointValid": true,
+      "incidentVersion": 2,
+      "incidentBundleBytes": 1236147,
+      "incidentInclusionStatus": "full",
+      "incidentInclusionProofs": 1000,
+      "incidentBuildMs": 37.17,
+      "incidentVerifyMs": 177.35,
+      "incidentValid": true
+    },
+    "merkleAnchor": {
+      "leaves": 1000,
+      "proofCount": 1000,
+      "maxProofPath": 10,
+      "rawSiblingBytes": 319488,
+      "proofJsonBytes": 780709,
+      "artifactBytes": 787461,
+      "inclusionBuildMs": 10.548,
+      "inclusionVerifyMs": 26.209,
+      "inclusionValid": true
     }
   },
   "corpus": {
@@ -150,7 +169,7 @@
         "id": "audit-query-latency-p99",
         "metric": "evidence.auditQueryLatencyP99Ms",
         "target": "reported",
-        "measured": "0.253",
+        "measured": "0.442",
         "gate": "advisory",
         "pass": true
       },
@@ -158,7 +177,7 @@
         "id": "audit-export-latency-p99",
         "metric": "evidence.auditExportLatencyP99Ms",
         "target": "reported",
-        "measured": "0.249",
+        "measured": "0.468",
         "gate": "advisory",
         "pass": true
       },
@@ -166,7 +185,7 @@
         "id": "policy-diff-latency",
         "metric": "evidence.policyDiffLatencyMs",
         "target": "reported",
-        "measured": "0.107",
+        "measured": "0.163",
         "gate": "advisory",
         "pass": true
       },
@@ -174,7 +193,7 @@
         "id": "guard-latency-p99",
         "metric": "evidence.guardLatencyP99Ms",
         "target": "reported",
-        "measured": "0.007",
+        "measured": "0.01",
         "gate": "advisory",
         "pass": true
       },
@@ -182,7 +201,7 @@
         "id": "decision-latency-p99-with-persistence",
         "metric": "evidence.decisionLatencyP99WithPersistenceMs",
         "target": "reported",
-        "measured": "1.236",
+        "measured": "2.393",
         "gate": "advisory",
         "pass": true
       },
@@ -190,7 +209,7 @@
         "id": "decision-latency-p99-without-persistence",
         "metric": "evidence.decisionLatencyP99WithoutPersistenceMs",
         "target": "reported",
-        "measured": "0.086",
+        "measured": "0.277",
         "gate": "advisory",
         "pass": true
       }

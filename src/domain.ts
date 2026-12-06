@@ -230,6 +230,13 @@ export interface AuthorizationDecision {
   readonly denyReason?: DenyReason;
   readonly policyId?: string;
   readonly capabilityId?: string;
+  /**
+   * Ticket 28: the appended authorization event's `eventHash` (its `seq` when
+   * no hash is in hand), so an adapter can join its tool-call transcript to the
+   * decision record. Absent only when the evidence append itself failed; no
+   * synthetic id is ever minted.
+   */
+  readonly decisionId?: string;
   readonly principal: string;
   readonly action: Action;
   readonly resourceId: string;

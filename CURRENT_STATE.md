@@ -65,9 +65,10 @@ TypeScript foundation on Node 24.18.0, ~18,800 lines of source across 65 modules
 `rest-anchors.ts`, `updates.ts`, `incident.ts`, `health.ts`, `anchors.ts`,
 `signature-suite.ts`, `signing-keys.ts`, `merkle.ts`,
 `retention.ts`, `adversarial.ts`, `policy-analysis.ts`, and
-`incident-store-pg.ts` are the latest additions), 966 tests
-(`tests/`, `security-tests/`; 944 pass, 22 Postgres-mode tests skip cleanly
-without `DATABASE_URL`; the full Postgres run is recorded under "What was
+`incident-store-pg.ts` are the latest additions), 983 tests
+(`tests/`, `security-tests/`; 960 pass, 23 Postgres/Docker-mode tests skip
+cleanly without `DATABASE_URL` or Docker; the full Postgres run is recorded
+under "What was
 tested"), a 12-case attack
 corpus (`security-attacks/`), legitimate-task fixtures and a document corpus
 (`security-fixtures/`), three policy fixtures (`tests/fixtures/policy/`), five
@@ -463,8 +464,8 @@ Dev dependencies: `typescript`, `@types/node`.
 
 ## What was tested
 
-All 966 tests run without `DATABASE_URL` (944 green; 22 Postgres-mode tests
-skip). On 2026-12-03 the Postgres suites ran live on a disposable Postgres 16
+All 983 tests run without `DATABASE_URL` (960 green; 23 Postgres/Docker-mode
+tests skip). On 2026-12-03 the Postgres suites ran live on a disposable Postgres 16
 container (serial, `--test-concurrency=1`): 980 tests, 979 pass, 0 fail, 1
 environment skip (the pg_dump rehearsal needs `RESTORE_DATABASE_URL`).
 Coverage of the
@@ -1166,13 +1167,14 @@ a state that trumps both, and its evidence is the ordinary decision log.
    issued after the incident.
 3. ~~**Cannot reconstruct or preserve evidence at scale.**~~ `preserve` pages
    the ordinary authorized audit export past M6's silent 1000-event cap,
-   verifies the bundle offline (content digest + chain + Ed25519 signatures +
-   anchor), writes an `asl-incident-bundle`, and records digest + head +
-   counts only; `reconstruct` summarizes decisions by reason/action, actors,
-   and incident actions over the same authorized slice.
+   verifies the bundle offline (v2 digest + hybrid suite + per-event Ed25519 +
+   optional checkpoint inclusion), writes an `asl-incident-bundle`, and
+   records digest + head + counts only; `reconstruct` summarizes decisions by
+   reason/action, actors, and incident actions over the same authorized slice.
 
-Tests: `tests/h13-incident-response.test.ts` (24, red-confirmed before the
+Tests: `tests/h13-incident-response.test.ts` (29, red-confirmed before the
 module existed - `ERR_MODULE_NOT_FOUND` recorded as the red signal),
+`tests/h13-incident-bundle-v2.test.ts` (15 for tickets 33/34),
 `tests/h13-revocation-pg.test.ts` (7: 3 static/redaction + 4 live, skip
 cleanly), and `tests/h13-import-order.test.ts` (1: the channel module must be
 importable first - the audit-found import-cycle regression). The
@@ -1190,6 +1192,21 @@ and global-incident events (`tenantId: ''`) were unreachable (now the
 H15 DoS trade), single-node freeze state is in-memory (durability is the
 Postgres channel's), the skip-clean live Postgres tests, and the ROADMAP
 residual that incident response can be slower than the attack.
+
+**Incident bundle v2 (0.3.0, tickets 33/34, ADR-047 follow-up).** `incident
+preserve` now writes `asl-incident-bundle` v2 by default: `digest` is sha256
+over content without `digest`/`signatures`, the body (digest and suite
+included, signatures excluded) is signed with the Ed25519 + ML-DSA-87 suite,
+per-event signatures stay Ed25519, and v1 is readable only under
+`allowLegacy`. Repeatable `--checkpoint <path>` embeds one inclusion record per
+v3 checkpoint: proofs for the bundle events inside the checkpoint batch, built
+from the full-chain batch (never a root over the tenant-filtered slice), with
+`inclusionStatus: full | partial` and the uncovered bundle seq ranges. Verify
+checks the bundle digest, every suite entry, per-event hashes/signatures, each
+checkpoint suite, every proof against the signed root and event hash, and the
+head binding. `preserve` refuses without both event private keys. Benchmark
+records `incidentBundleBytes` (1,236,147 at 1,000 events), `incidentBuildMs`
+(37.2), and `incidentVerifyMs` (177.4) with 1,000 inclusion proofs, valid.
 
 ## What H15 closed
 

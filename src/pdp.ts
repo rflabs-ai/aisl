@@ -202,7 +202,7 @@ export class AuthorizationService {
       Date.now(),
     );
     try {
-      this.eventLog.append({
+      const event = this.eventLog.append({
         tenantId: principal.tenantId,
         principal: principal.id,
         actor: principal.id,
@@ -215,6 +215,7 @@ export class AuthorizationService {
         metadata: { phase: 'decision', reason: decision.reason, fault: 'clock' },
       });
       this.health.mark('store', 'ok');
+      return withDecisionId(decision, event);
     } catch {
       this.health.mark('store', 'unavailable', 'evidence append failed');
     }
@@ -615,7 +616,7 @@ export class AuthorizationService {
         at,
       );
       try {
-        this.eventLog.append({
+        const event = this.eventLog.append({
           tenantId: principal.tenantId,
           principal: principal.id,
           actor: principal.id,
@@ -627,6 +628,7 @@ export class AuthorizationService {
           result: 'denied',
           metadata: { phase: 'decision', reason: decision.reason, authCheck: 'failed' },
         });
+        return withDecisionId(decision, event);
       } catch {
         // Evidence write failure on an auth check — still deny, still observed.
         this.health.mark('store', 'unavailable', 'evidence append failed');
@@ -636,7 +638,7 @@ export class AuthorizationService {
 
     const decision = this.evaluate(input, at);
     try {
-      this.eventLog.append({
+      const event = this.eventLog.append({
         tenantId: principal.tenantId,
         principal: principal.id,
         actor: principal.id,
@@ -651,6 +653,7 @@ export class AuthorizationService {
         metadata: { phase: 'decision', reason: decision.reason },
       });
       this.health.mark('store', 'ok');
+      return withDecisionId(decision, event);
     } catch (error) {
       // H15 (ADR-027): the observed store fault drives the health transition
       // (one loud signal per transition, not one warning per denied decision).
@@ -1029,6 +1032,21 @@ export class AuthorizationService {
       );
     }
   }
+}
+
+/**
+ * Ticket 28: bind the returned decision to the event that records it. The
+ * event hash is content-addressed and stable; `seq` is the fallback for an
+ * event object without a hash. No event, no id: a decision whose evidence
+ * append failed must not carry a synthetic join key.
+ */
+function withDecisionId(
+  decision: AuthorizationDecision,
+  event: Pick<SecurityEvent, 'eventHash' | 'seq'>,
+): AuthorizationDecision {
+  const decisionId =
+    typeof event.eventHash === 'string' && event.eventHash !== '' ? event.eventHash : String(event.seq);
+  return { ...decision, decisionId };
 }
 
 export function authorizationRoot(tenantId: string): Principal {

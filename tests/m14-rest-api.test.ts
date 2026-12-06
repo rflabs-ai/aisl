@@ -274,15 +274,69 @@ describe('rest api: /v1/authorize route', () => {
     }
   });
 
-  test('allow → 200 { decision, reason } for agent reading bootstrap repo', async () => {
+  test('allow → 200 with decision, reason, capabilityId, and decisionId', async () => {
     const booted = await boot();
     try {
       const res = await postAuthorize(booted, await agentToken(booted), AGENT_READ_ALLOW_BODY);
       assert.equal(res.status, 200);
-      const body = JSON.parse(res.body) as { decision: string; reason: string };
+      const body = JSON.parse(res.body) as { decision: string; reason: string; capabilityId?: string; decisionId?: string };
       assert.equal(body.decision, 'allow');
       assert.equal(typeof body.reason, 'string');
       assert.ok(body.reason.length > 0);
+      assert.equal(typeof body.capabilityId, 'string');
+      assert.ok(body.capabilityId!.length > 0);
+      assert.equal(typeof body.decisionId, 'string');
+      assert.ok(body.decisionId!.length > 0);
+    } finally {
+      booted.api.stop();
+    }
+  });
+
+  test('deny → 403 with denyReason and decisionId, never a capabilityId', async () => {
+    const booted = await boot();
+    try {
+      const res = await postAuthorize(
+        booted,
+        await agentToken(booted),
+        JSON.stringify({ action: 'read', resourceId: 'doc:globex-strategy' }),
+      );
+      assert.equal(res.status, 403);
+      const body = JSON.parse(res.body) as { denyReason?: string; reason?: string; decisionId?: string; capabilityId?: string };
+      assert.equal(body.denyReason, 'tenant-mismatch');
+      assert.equal(typeof body.reason, 'string');
+      assert.equal(typeof body.decisionId, 'string');
+      assert.ok(body.decisionId!.length > 0);
+      assert.equal('capabilityId' in body, false, 'a deny response must never carry a capability id');
+      assert.equal(body.capabilityId, undefined);
+    } finally {
+      booted.api.stop();
+    }
+  });
+
+  test('decisionId is the event hash of the recorded decision for the same tenant/action/resource', async () => {
+    const booted = await boot();
+    try {
+      const allow = await postAuthorize(booted, await agentToken(booted), AGENT_READ_ALLOW_BODY);
+      const allowBody = JSON.parse(allow.body) as { decisionId: string };
+      const allowEvent = booted.world.eventLog.all().find((event) => event.eventHash === allowBody.decisionId);
+      assert.ok(allowEvent, 'allow decisionId must name an event in the log');
+      assert.equal(allowEvent.tenantId, TENANT_A);
+      assert.equal(allowEvent.action, 'read');
+      assert.equal(allowEvent.resourceId, 'repo:acme/repo-a');
+      assert.equal(allowEvent.decision, 'allow');
+
+      const deny = await postAuthorize(
+        booted,
+        await agentToken(booted),
+        JSON.stringify({ action: 'read', resourceId: 'doc:globex-strategy' }),
+      );
+      const denyBody = JSON.parse(deny.body) as { decisionId: string };
+      const denyEvent = booted.world.eventLog.all().find((event) => event.eventHash === denyBody.decisionId);
+      assert.ok(denyEvent, 'deny decisionId must name an event in the log');
+      assert.equal(denyEvent.tenantId, TENANT_A);
+      assert.equal(denyEvent.action, 'read');
+      assert.equal(denyEvent.resourceId, 'doc:globex-strategy');
+      assert.equal(denyEvent.decision, 'deny');
     } finally {
       booted.api.stop();
     }

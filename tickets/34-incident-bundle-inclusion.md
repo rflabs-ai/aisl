@@ -1,6 +1,6 @@
 # Ticket 34: incident bundle carries v3 checkpoint inclusion proofs
 
-Status: open
+Status: done 2026-12-06 on `feat/0.3.0-ticket-28-incident`; gate green; pending merge.
 Depends on: ticket 33
 Area: evidence / incident
 Source: 2026-12-06. Follow-up to ADR-047; target release 0.3.0.
@@ -38,12 +38,13 @@ without per-event post-quantum binding.
 
 ## Acceptance
 
-- [ ] A preserved incident bundle with a v3 checkpoint verifies with both keys and every in-window proof.
-- [ ] A tampered event, a proof from another batch, a wrong root, and a missing proof fail.
-- [ ] An incident window outside the checkpoint batch is `partial` and names the uncovered ranges.
-- [ ] v1 bundles still verify only with `allowLegacy`.
-- [ ] Claims 21 and 39, TM-004, and DEPLOYMENT name the inclusion evidence and the partial-window ceiling.
-- [ ] No new runtime dependency; the benchmark records bundle size and verify time at 1,000 events.
+- [x] A preserved incident bundle with a v3 checkpoint verifies with both keys and every in-window proof.
+- [x] A tampered event, a proof from another batch, a wrong root, and a missing proof fail.
+- [x] An incident window outside the checkpoint batch is `partial` and names the uncovered ranges.
+- [x] v1 bundles still verify only with `allowLegacy`.
+- [x] Claims 21 and 39, TM-004, and DEPLOYMENT name the inclusion evidence and the partial-window ceiling.
+- [x] No new runtime dependency; the benchmark records bundle size and verify time at 1,000 events
+      (`evidence.v2Anchor.incidentBundleBytes` / `incidentVerifyMs`).
 
 ## Notes
 

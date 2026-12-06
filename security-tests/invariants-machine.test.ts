@@ -138,6 +138,11 @@ describe('stage 3: machine-checked invariants', () => {
     const resourceId = world.resources.internalDoc!;
     const a = world.authorization.authorize({ principal: world.agent, action: 'read', resourceId });
     const b = world.authorization.authorize({ principal: world.agent, action: 'read', resourceId });
-    assert.deepEqual(a, b);
+    const { decisionId: aId, ...aRest } = a;
+    const { decisionId: bId, ...bRest } = b;
+    assert.deepEqual(aRest, bRest);
+    assert.equal(typeof aId, 'string');
+    assert.equal(typeof bId, 'string');
+    assert.notEqual(aId, bId, 'each decision binds its own appended event');
   });
 });

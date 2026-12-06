@@ -88,7 +88,15 @@ import {
   type RollbackGrantV2,
   type UpdateDescriptorV2,
 } from './updates.ts';
-import { InMemoryRevocationChannel, verifyIncidentBundle, type IncidentBundle } from './incident.ts';
+import {
+  InMemoryRevocationChannel,
+  buildIncidentInclusion,
+  bundleDigest,
+  signIncidentBundle,
+  verifyIncidentBundle,
+  type IncidentBundle,
+  type IncidentBundleDraftV2,
+} from './incident.ts';
 import { ClockGuard } from './health.ts';
 import {
   HttpAnchorSink,
@@ -866,14 +874,15 @@ async function demo(): Promise<void> {
         fromSeq: 0,
         toSeq: h13NodeA.eventLog.all().at(-1)!.seq,
         outPath: h13BundlePath,
+        privateKeys: demoEventPrivate,
       });
       const h13Parsed = JSON.parse(readFileSync(h13BundlePath, 'utf8')) as IncidentBundle;
-      const h13Verified = verifyIncidentBundle(h13Parsed, { publicKey: eventPublicKey(), allowLegacy: true });
+      const h13Verified = verifyIncidentBundle(h13Parsed, { publicKeys: demoEventPublic });
       line(
         'preserve incident window',
         h13Verified.valid ? 'VERIFIED' : 'FAIL',
         h13Verified.valid
-          ? `${h13Preserved.events} events, digest ${h13Preserved.digest.slice(0, 16)}..., chain=${h13Preserved.chainValid}, anchor=${h13Preserved.anchorMatch}`
+          ? `v${h13Parsed.version} ${h13Preserved.events} events, digest ${h13Preserved.digest.slice(0, 16)}..., inclusion=${h13Preserved.inclusionStatus}, chain=${h13Preserved.chainValid}, anchor=${h13Preserved.anchorMatch}`
           : h13Verified.errors.join('; '),
       );
     } finally {
@@ -1312,6 +1321,41 @@ async function benchmark(): Promise<void> {
     inclusionVerifyMs,
     inclusionValid: measuredInclusionCheck.valid,
   };
+
+  // Ticket 33/34: the incident bundle v2 carries the suite and the checkpoint
+  // inclusion evidence. Measure build, JSON size, and offline verify at 1,000
+  // events on the same isolated chain.
+  const incidentInclusion = buildIncidentInclusion(anchorEvents, anchorEvents, [measuredCheckpoint]);
+  const incidentHead = anchorEvents.at(-1)!;
+  const incidentDraft: IncidentBundleDraftV2 = {
+    type: 'asl-incident-bundle',
+    version: 2,
+    tenantId: TENANT_A,
+    requestedFromSeq: 0,
+    requestedToSeq: incidentHead.seq,
+    fromSeq: 0,
+    toSeq: incidentHead.seq,
+    generatedAt: incidentHead.timestamp,
+    events: anchorEvents,
+    head: incidentHead.eventHash,
+    previousHead: null,
+    contiguous: true,
+    chainValid: anchorStore.verify().valid,
+    anchorMatch: false,
+    inclusion: incidentInclusion.inclusion,
+    inclusionStatus: incidentInclusion.status,
+    uncoveredSeqRanges: incidentInclusion.uncoveredSeqRanges,
+    digest: '',
+  };
+  const incidentBuildStart = performance.now();
+  const measuredIncident = signIncidentBundle(
+    { ...incidentDraft, digest: bundleDigest(incidentDraft) },
+    { suite: ['ed25519', 'ml-dsa-87'], privateKeys: anchorPrivate },
+  );
+  const incidentBuildMs = anchorRound(performance.now() - incidentBuildStart);
+  const incidentVerifyStart = performance.now();
+  const measuredIncidentCheck = verifyIncidentBundle(measuredIncident, { publicKeys: anchorPublic });
+  const incidentVerifyMs = anchorRound(performance.now() - incidentVerifyStart);
   anchorStore.close();
   const v2Anchor = {
     events: anchorEvents.length,
@@ -1324,6 +1368,13 @@ async function benchmark(): Promise<void> {
     checkpointSignMs,
     checkpointVerifyMs,
     checkpointValid: measuredCheckpointCheck.valid,
+    incidentVersion: measuredIncident.version,
+    incidentBundleBytes: Buffer.byteLength(JSON.stringify(measuredIncident), 'utf8'),
+    incidentInclusionStatus: incidentInclusion.status,
+    incidentInclusionProofs: incidentInclusion.inclusion.reduce((count, entry) => count + entry.proofs.length, 0),
+    incidentBuildMs,
+    incidentVerifyMs,
+    incidentValid: measuredIncidentCheck.valid,
   };
 
   const events = world.eventLog.all();
@@ -2083,7 +2134,7 @@ async function incidentCommand(): Promise<void> {
     console.error('         incident revoke-cap <capabilityId> <tenantId> <reason...>');
     console.error('         incident revoke-session <sessionId> <tenantId> <reason...>');
     console.error('         incident revoke-token <tokenId> <tenantId> <reason...>');
-    console.error('         incident preserve <tenantId | *> <fromSeq> <toSeq> [outPath]');
+    console.error('         incident preserve <tenantId | *> <fromSeq> <toSeq> [outPath] [--checkpoint <path>]...');
     console.error('         incident report <tenantId | *> <fromSeq> <toSeq>');
     process.exitCode = 1;
   };
@@ -2171,9 +2222,35 @@ async function incidentCommand(): Promise<void> {
         provenance: { source: 'policy-grant', note: 'operator CLI incident evidence access' },
       });
       if (sub === 'preserve') {
-        const outPath = process.argv[7] ?? join(ROOT, 'artifacts', `incident-${tenantId.replace('*', 'global')}-${fromSeq}-${toSeq}.json`);
-        const result = world.incident.preserve({ principal: world.user, tenantId, fromSeq, toSeq, outPath });
-        line('incident bundle preserved', 'OK', `${result.events} events, digest ${result.digest.slice(0, 19)}..., chain=${result.chainValid}`);
+        const checkpoints: EvidenceCheckpoint[] = [];
+        let outPath: string | undefined;
+        const args = process.argv.slice(7);
+        for (let i = 0; i < args.length; i++) {
+          const arg = args[i]!;
+          if (arg === '--checkpoint') {
+            const path = args[++i];
+            if (!path) return usage();
+            const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+            if (typeof parsed !== 'object' || parsed === null || (parsed as { type?: unknown }).type !== 'asl-anchor-checkpoint') {
+              throw new Error(`checkpoint file is not an asl-anchor-checkpoint JSON object: ${path}`);
+            }
+            checkpoints.push(parsed as EvidenceCheckpoint);
+          } else if (outPath === undefined) {
+            outPath = arg;
+          } else {
+            return usage();
+          }
+        }
+        const targetPath = outPath ?? join(ROOT, 'artifacts', `incident-${tenantId.replace('*', 'global')}-${fromSeq}-${toSeq}.json`);
+        const result = world.incident.preserve({
+          principal: world.user,
+          tenantId,
+          fromSeq,
+          toSeq,
+          outPath: targetPath,
+          ...(checkpoints.length > 0 ? { checkpoints } : {}),
+        });
+        line('incident bundle preserved', 'OK', `v${result.version} ${result.events} events, digest ${result.digest.slice(0, 19)}..., inclusion=${result.inclusionStatus ?? 'n/a'} (${result.inclusionProofs ?? 0} proofs), chain=${result.chainValid}`);
         console.log(`  artifact: ${result.path}`);
       } else {
         const report = world.incident.reconstruct({ principal: world.user, tenantId, fromSeq, toSeq });

@@ -3441,8 +3441,8 @@ though it is Ed25519-only and has no bundle suite.
    query path. The `asl-incident-bundle` from `incident preserve` is a
    different artifact: it reuses the historical event shape but carries its own
    type, version, and digest, and stays an Ed25519-only evidence artifact for
-   now. Extending it with the v3 inclusion artifact is follow-up work, not
-   implied by this decision.
+   now. The suite upgrade is ticket 33 and the inclusion artifact is ticket 34;
+   both target 0.3.0.
 
 **Consequences:**
 

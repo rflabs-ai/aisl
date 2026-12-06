@@ -1,7 +1,7 @@
 # Session report: ticket 27, v3 Merkle batch root and per-event inclusion
 
 Date: 2026-12-03
-Repo: `C:\Users\kcpat\projects\ai-security-layer`
+Repo: `ai-security-layer`
 Base: `main` at `a561619`; tag `v0.2.0` at `da4fead`
 Commits: `830fac4` (implementation), `d71704a` (merge), `c385768` (review
 hardening), `c66e626` (merge)

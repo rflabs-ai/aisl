@@ -75,9 +75,10 @@ rest of the story.
   whitelist parser; a classification egress gate on every provider call.
 - **Verification + evidence:** post-execution checks; a hash-chained,
   Ed25519-signed per event, append-only event log with per-classification
-  sealed content, v2 bundles and v3 checkpoints signed by Ed25519 + ML-DSA-87,
-  per-event Merkle inclusion proofs at one post-quantum signature per batch,
-  head-hash anchor, offline bundle verification, and authorized audit query.
+  sealed content, v2 bundles, v3 checkpoints, and incident bundles signed by
+  Ed25519 + ML-DSA-87, per-event Merkle inclusion proofs at one post-quantum
+  signature per batch, head-hash anchor, offline bundle verification, and
+  authorized audit query.
 - **Reliability:** output guard (evidence-bound claims, fallback ladder,
   sealed originals) so the text channel is constrained too.
 - **Platform:** REST API (`node:http` whitelist router), Postgres control plane

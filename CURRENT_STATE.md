@@ -1,11 +1,14 @@
 # CURRENT STATE
 
-Honest snapshot. Updated after the ML-DSA evidence-chain migration (2026-12-03).
-Release 0.2.0 raises the Node floor to `>= 24.18.0` (native ML-DSA-87 needs
-OpenSSL 3.5) and moves every new bundle, checkpoint, build manifest, update
+Honest snapshot. Updated after the 0.3.0 evidence-format release (2026-12-06).
+Release 0.3.0 adds v3 checkpoints with RFC 6962 Merkle batch roots and per-event
+inclusion evidence, and upgrades the incident bundle to v2 (Ed25519 + ML-DSA-87
+suite plus optional checkpoint inclusion). Release 0.2.0 raised the Node floor
+to `>= 24.18.0` (native ML-DSA-87 needs
+OpenSSL 3.5) and moved every new bundle, checkpoint, build manifest, update
 descriptor, and rollback grant to one Ed25519 + ML-DSA-87 suite (ADR-046). Per-
 event signatures remain Ed25519; v1 artifacts are legacy and require
-`allowLegacy: true`. This is a breaking floor change for the public package.
+`allowLegacy: true`. The 0.3.0 format changes are breaking for 0.2.0 readers.
 Stage 0 (ADR-020) and Stage 1 (M16, ADR-021) are
 fully [DONE]: deterministic document ingestion, read-only Git integration, the
 capability-request persistence seam, the developer setup scripts, the minimal
@@ -66,10 +69,9 @@ TypeScript foundation on Node 24.18.0, ~18,800 lines of source across 65 modules
 `signature-suite.ts`, `signing-keys.ts`, `merkle.ts`,
 `retention.ts`, `adversarial.ts`, `policy-analysis.ts`, and
 `incident-store-pg.ts` are the latest additions), 983 tests
-(`tests/`, `security-tests/`; 960 pass, 23 Postgres/Docker-mode tests skip
+(`tests/`, `security-tests/`; 961 pass, 22 Postgres/Docker-mode tests skip
 cleanly without `DATABASE_URL` or Docker; the full Postgres run is recorded
-under "What was
-tested"), a 12-case attack
+under "What was tested"), a 12-case attack
 corpus (`security-attacks/`), legitimate-task fixtures and a document corpus
 (`security-fixtures/`), three policy fixtures (`tests/fixtures/policy/`), five
 threat models (`threat-models/`), a measured benchmark (`benchmarks/results.json`),
@@ -464,9 +466,9 @@ Dev dependencies: `typescript`, `@types/node`.
 
 ## What was tested
 
-All 983 tests run without `DATABASE_URL` (960 green; 23 Postgres/Docker-mode
-tests skip). On 2026-12-03 the Postgres suites ran live on a disposable Postgres 16
-container (serial, `--test-concurrency=1`): 980 tests, 979 pass, 0 fail, 1
+All 983 tests run without `DATABASE_URL` (961 green; 22 Postgres/Docker-mode
+tests skip). On 2026-12-06 the Postgres suites ran live on a disposable Postgres 16
+container (serial, `--test-concurrency=1`): 997 tests, 996 pass, 0 fail, 1
 environment skip (the pg_dump rehearsal needs `RESTORE_DATABASE_URL`).
 Coverage of the
 twelve invariants plus M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M13, M14, M15, M16, M17, M18, M19, H1, H10, H12, H13, H15, H2, H8, H11:

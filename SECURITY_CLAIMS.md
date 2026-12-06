@@ -319,7 +319,7 @@ a colluding/split-view witness operator),
 that is the residual risk. Verification without the
 public keys still detects modification and tail truncation via the hash chain;
 signature verification is what proves *who* signed each artifact. Rotation of
-the event key set is not implemented (no key IDs in 0.2.0): a key compromise
+the event key set is not implemented (no key IDs in 0.3.0): a key compromise
 requires re-signing history (a migration, not a flag), same caveat as ADR-013.
 
 **Residual risk:** LOW when an H11 witness or checkpoint is off-host and HONEST
@@ -824,7 +824,7 @@ checkpoint proves inclusion only for its batch window (at most the most recent
 not directly by that root. An incident bundle v2 inherits that ceiling: only
 the supplied checkpoint batches are proven, events outside them are
 `partial` with the uncovered bundle seq ranges recorded, and a bundle with no
-checkpoint is entirely `partial`. There are no key IDs in 0.2.0, so rotation is a flag
+checkpoint is entirely `partial`. There are no key IDs in 0.3.0, so rotation is a flag
 day: re-sign or re-export artifacts under the new key set. KMS-backed key
 custody, key IDs, and signed-key bundles are HARD-stage items.
 

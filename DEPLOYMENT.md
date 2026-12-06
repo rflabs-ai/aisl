@@ -438,7 +438,8 @@ release flow is gate → sign → verify-before-start:
    2026-12-03; passphrase in the password manager). The container holds both
    the Ed25519 and ML-DSA-87 pairs and the public fingerprints. The 0.2.0
    manifest binds the tagged tree (`da4fead`, tag `v0.2.0`); a later `main`
-   commit needs a new manifest to verify.
+   commit needs a new manifest to verify. The 0.3.0 manifest reuses the same
+   key set; its signed tree is the release commit tagged `v0.3.0`.
 5. **Residuals:** no transparency-log publication of the manifest/SBOM
    (H11/Stage-3); no CI enforcement in-repo; a coerced maintainer with
    repo-write can still land a reviewed PR - H10 raises the cost, it does not

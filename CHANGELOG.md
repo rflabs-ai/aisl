@@ -4,9 +4,19 @@ All notable changes to `@kcpatt27/aisl`. Dates are release dates. The release
 state of record is `notes-vault/RELEASES.md`; this file summarizes the change
 set for each version.
 
-## Unreleased (post-0.2.0)
+## 0.3.0 - 2026-12-06
 
-See ADR-047 and ticket 27. No package release is cut by these changes.
+Breaking evidence-format release. Verifiers must be upgraded before a signer
+writes v3 checkpoints or incident bundle v2.
+
+### Breaking
+
+- **v3 checkpoints are the default.** `createCheckpoint` now writes `version: 3`
+  with the RFC 6962 Merkle root and batch window. A 0.2.0 verifier refuses v3;
+  v2 checkpoints still verify, and v1 stays behind `allowLegacy`.
+- **Incident preserve writes `asl-incident-bundle` v2 by default.** v2 carries
+  the Ed25519 + ML-DSA-87 suite and optional checkpoint inclusion; a 0.2.0
+  reader refuses v2. v1 remains readable only with `allowLegacy: true`.
 
 ### Added
 

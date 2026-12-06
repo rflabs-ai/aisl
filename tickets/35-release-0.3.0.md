@@ -16,10 +16,11 @@ Source: 2026-12-06. Includes tickets 27, 28, 33, and 34.
 
 ## Checklist
 
-- [ ] Merge the ticket 28 and incident bundle work; full gate green.
-- [ ] Bump `package.json` to 0.3.0; CHANGELOG 0.3.0; RELEASES row.
-- [ ] Update CURRENT_STATE, ROADMAP, README, DEPLOYMENT for the incident bundle.
-- [ ] Run `npm run typecheck && npm test`, demo, benchmark, pack-release.
+- [x] Merge the ticket 28 and incident bundle work; full gate green.
+- [x] Bump `package.json` to 0.3.0; CHANGELOG 0.3.0 (the notes-vault RELEASES
+      row is operator-owned).
+- [x] Update CURRENT_STATE, ROADMAP, README, DEPLOYMENT for the incident bundle.
+- [x] Run `npm run typecheck && npm test`, demo, benchmark, pack-release.
 - [ ] Commit the tree. Sign the manifest on the clean index (ticket 26).
 - [ ] Commit `artifacts/build-manifest.json` + `.sig.json`; tag `v0.3.0`.
 - [ ] Push the release commit and tag together; do not move `v0.2.0`.

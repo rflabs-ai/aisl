@@ -6,7 +6,7 @@ projects ship something they cannot support.
 | Release | Meaning | Status |
 | --- | --- | --- |
 | **Source** | someone can clone, read, build and run it | **released 0.3.0** (2026-12-06), tag `v0.3.0` at `b5d91da` |
-| **Package** | `npm i @kcpatt27/aisl` works | 0.2.0 published; 0.3.0 tagged, npm publish pending (operator-owned) |
+| **Package** | `npm i @kcpatt27/aisl` works | **released 0.3.0** on npm (2026-12-07) |
 | **Service** | someone else runs it exposed to a network | **conditionally ready**: an embedder must wire `RestApi`; no `serve` command, no CLI host, and in-process TLS is absent |
 
 ---
@@ -33,9 +33,10 @@ the incident bundle is v2 (hybrid suite plus optional checkpoint inclusion), and
 `AuditExport` is deprecated as evidence. A 0.2.0 reader refuses v3 and incident
 bundle v2; upgrade verifiers before signers write them.
 
-## Package release - 0.2.0 published; 0.3.0 pending
+## Package release - 0.3.0 published
 
-The 0.3.0 tarball is ready and the installed CLI passes the packaging test.
+The 0.3.0 tarball is published and the installed CLI passes the packaging
+test.
 
 - [x] `files` allowlist: 161 files, 1.66 MB unpacked, 427 kB packed. Ships
       `dist`, `src`, `bin`, `tools/manifests`, `security-attacks`,
@@ -46,9 +47,10 @@ The 0.3.0 tarball is ready and the installed CLI passes the packaging test.
 - [x] Extracted tarball runs: `node node_modules/aisl/bin/aisl.mjs demo` exits
       0 from the installed layout (asserted in
       `tests/packaging-installed-cli.test.ts`).
-- [x] `npm publish` as `@kcpatt27/aisl@0.2.0` (2026-12-03); 0.3.0 is not yet
-      published.
-- [ ] `npm publish` as `@kcpatt27/aisl@0.3.0` from tag `v0.3.0` (operator).
+- [x] `npm publish` as `@kcpatt27/aisl@0.2.0` (2026-12-03) and 0.3.0
+      (2026-12-07; integrity
+      `sha512-iF6LIjIj13c0gJlbxE/Nr+pqPGvvghKSQZsYfAadRbBa6V4UULF2e8YpTN9cteLQIJxUr9iwtvltqXl/MtgECQ==`,
+      shasum `17cf3a3072158681f02fc2686a37b6d14e77e234`).
 
 **Manifest limit:** the signed build manifest covers the tracked source tree,
 not the npm tarball. The tarball ships only `artifacts/sbom.json`; it does not
@@ -59,8 +61,8 @@ claim the build manifest verifies the npm tarball.
 
 **Post-tag docs:** the crypto-posture and release-readiness corrections in this
 file landed after `v0.3.0` was tagged. The signed source release is the tag; the
-corrections are on `main` for 0.3.1. If the package must carry the manifest and
-keys, cut 0.3.1 rather than moving `v0.3.0`.
+corrections are on `main`. A 0.3.1 can carry the package-level manifest and keys
+or a signed tree that includes the corrections; do not move `v0.3.0`.
 
 ## Crypto posture (2026-12-06)
 
@@ -106,18 +108,18 @@ a reverse proxy that owns rate limits.*
 
 ## When you flip it
 
-The source tag exists; the package publish and announcement are the remaining
-operator steps.
+The source and package releases are published. The notes-vault row and the
+announcement remain.
 
-1. `npm publish` from tag `v0.3.0`. `prepublishOnly` runs typecheck, tests, and
-   the build, so a publish cannot ship a `dist` older than the source.
-2. Create the GitHub release with the public keys/fingerprints and the manifest,
-   and state the tarball/manifest limit above.
-3. Update the notes-vault `RELEASES.md` row (operator-owned).
-4. Clean-clone test in a temp directory: clone, install, `npm run demo`,
+1. [x] `npm publish` from tag `v0.3.0` (2026-12-07; manual build with
+   `--ignore-scripts`; the tree had already passed the full gate).
+2. [x] Create the GitHub release with the public keys/fingerprints and the
+   manifest (2026-12-06; tarball/manifest limit stated).
+3. [ ] Update the notes-vault `RELEASES.md` row (operator-owned).
+4. [ ] Clean-clone test in a temp directory: clone, install, `npm run demo`,
    `npm test`. This is the closest thing to a stranger who will not read the
    docs.
-5. Announce, then send five pilot messages the same day.
+5. [ ] Announce, then send five pilot messages the same day.
 
 If the week gets tight, the order of importance is: publish the tarball, write
 the release notes with the honest residuals, then announce.

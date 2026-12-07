@@ -24,6 +24,45 @@ was left, and what the next session should pick up.
 
 ---
 
+### SESSION 52 - 2026-12-07 - opencode/0.3.0 release and PQ research
+
+**Did:**
+- Released 0.3.0: v3 Merkle checkpoints and inclusion evidence, incident bundle
+  v2 suite plus inclusion, authorize `decisionId`, `AuditExport` deprecated as
+  evidence.
+- Fixed the review-found v1 incident bundle no-key regression; added the v1
+  refusal test and merged the configured public keys into the preserve
+  self-check.
+- Ran the PQ research pass (NSA PP-26-4956, NIST IR 8547, OpenSSL/Node,
+  IACR/CFRG, Daybreak) and corrected the claims: Ed25519 is not broken; the
+  post-quantum guarantee is ML-DSA-87 alone; no CNSA 2.0 compliance claim.
+- Published the signed source tag `v0.3.0` (`b5d91da`), the GitHub release with
+  the public keys and manifest, and npm `@kcpatt27/aisl@0.3.0` (2026-12-07).
+- Refreshed `docs/RELEASE.md`, `docs/releases/0.3.0.md`, ticket 35, and the
+  notes-vault `RELEASES.md` row.
+
+**Left:**
+- Ticket 26 (refuse to sign a dirty index) is still open; the 0.3.0 manifest was
+  signed on a manually verified clean tree.
+- Tickets 29/30 (exec wrapper, harness hook) are the next workstream; 31/32
+  remain.
+- 0.3.1 is optional: package-level manifest and keys, or a signed tree with the
+  post-tag docs.
+
+**Next session should:**
+- Implement ticket 26, then ticket 29/30 against the new `decisionId` contract.
+- Do not move `v0.3.0`; if the package must carry the manifest and keys, cut
+  0.3.1.
+
+**Evidence:**
+- Tag `v0.3.0` at `b5d91da`; npm integrity
+  `sha512-iF6LIjIj13c0gJlbxE/Nr+pqPGvvghKSQZsYfAadRbBa6V4UULF2e8YpTN9cteLQIJxUr9iwtvltqXl/MtgECQ==`;
+  GitHub release `https://github.com/rflabs-ai/aisl/releases/tag/v0.3.0`.
+- Gate 983 tests / 961 pass / 0 fail / 22 skips; Postgres 16 serial 997/996/0/1;
+  `build verify` passes; research gate PASS.
+
+---
+
 ### SESSION 51 - 2026-12-03 - opencode/merkle-batch-root (ticket 27)
 
 **Did:**

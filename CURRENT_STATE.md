@@ -1,6 +1,7 @@
 # CURRENT STATE
 
-Honest snapshot. Updated after the 0.3.0 evidence-format release (2026-12-06).
+Honest snapshot. Updated after the 0.3.0 evidence-format release (source
+2026-12-06, npm 2026-12-07).
 Release 0.3.0 adds v3 checkpoints with RFC 6962 Merkle batch roots and per-event
 inclusion evidence, and upgrades the incident bundle to v2 (Ed25519 + ML-DSA-87
 suite plus optional checkpoint inclusion). Release 0.2.0 raised the Node floor
